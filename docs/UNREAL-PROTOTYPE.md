@@ -40,8 +40,9 @@ Visible now in the terminal UI:
   items with bounded unified diffs, plus an aggregated turn diff. Snapshots are
   scoped to the writable `/workspace`, text files only, size- and count-bounded,
   skipping caches, binaries and symlinks that escape the workspace.
-- Real token usage in the footer (`used`, `in`, `out`): cumulative totals per
-  thread and per-turn `last` values, taken from the runner's `Usage` records.
+- Real token usage in the footer (`used`, `in`, `out`): cumulative `total` per
+  thread plus a `last` value. `last` carries the latest single request's usage
+  (the current context size the footer reads), not a per-turn sum.
 - Multi-turn memory using Unreal session IDs, fresh threads and interruption.
 
 Honest limits:
@@ -49,10 +50,10 @@ Honest limits:
 - Replies render as whole completed model messages, not token-by-token. The
   unmodified runner emits whole `model_response` items and ignores partial
   messages, so no per-token stream exists to forward. Deltas are not faked.
-- This frontend's footer has no live tokens-per-second field. Real `outputTokens`
-  and turn `durationMs` are supplied, so whole-turn throughput is the
-  `outputTokens / durationMs` ratio of the last turn (an end-of-turn value, not a
-  live generation rate). Generation-only speed is not separated from tool time.
+- The footer's tokens-per-second field works once given timing data; this build
+  previously read n/a because the adapter supplied none. It now reads a real
+  whole-turn throughput from `outputTokens / durationMs` (end-of-turn, not a
+  live per-token rate).
 - Some stock slash commands and the printed remote-server reconnect hint do not
   apply. Exit cancels the active work and releases the leased worker; relaunch
   with `marathon unreal`.
@@ -112,14 +113,29 @@ rebuild; the same `.marathon/unreal-agent-eval/bin/marathon-ui` binary is used.
 - Interrupt and disconnect still cancel the runner and mark unclosed tools
   failed with an explicit reason.
 
+Follow-up review pass (same branch), five fixes with matching coverage:
+
+- `_snapshot` resolves symlink entries via `Path(entry.path).resolve()`; the
+  raw `str.resolve()` raised `AttributeError` and could hang a turn.
+- Skipped files (over the size cap or binary) are tracked separately, so a file
+  that merely grows past the cap is no longer misreported as deleted.
+- Patch bodies match the frontend: add/delete carry raw file content; update
+  carries a unified diff built with `lineterm="\n"` (no doubled blank lines).
+- `tokenUsage.last` reports the latest single request's usage (context size);
+  cumulative counts live only in `total`.
+- Inline tool stdout/stderr are Go `[]byte` (base64) and are now decoded back
+  to text (`aGVsbG8K` -> `hello`).
+
 Tests actually run (CPU-only, no GPU, no private sessions):
 `.marathon/venv/bin/python -m unittest discover -s tests -p 'test_unreal*.py'`
-=> 18 tests OK; the opt-in compiled boundary test also passed with
-`MARATHON_UNREAL_TEST_BIN` set to the staged `marathon-ui`. New synthetic cases
-cover tool start/output/success/failure, multiple calls with stable ids,
-canceled operations, non-terminal heartbeats, present vs absent usage,
-reasoning summaries, file add/update/delete diffs, and interrupt with an
-unclosed tool. Normal `marathon` was left running and unchanged.
+=> 22 pass, 1 skipped; with `MARATHON_UNREAL_TEST_BIN` pointed at the staged
+`marathon-ui` all 23 pass, including the compiled boundary test. New synthetic
+cases cover tool start/output/success/failure, multiple calls with stable ids,
+canceled operations, non-terminal heartbeats, present vs absent usage, the
+latest-not-summed `last`, reasoning summaries, base64 inline output, symlink
+following, add/update/delete diff bodies against the render contract, a grown
+file that is skipped rather than deleted, and interrupt with an unclosed tool.
+Normal `marathon` was left running and unchanged.
 
 The end-to-end two-turn capture ran against the adapter with the real event
 schema on all CPUs (all three pool workers held live locks, so no free GPU was
@@ -133,8 +149,8 @@ protocol-level notification stream rather than claimed visual verification.
 
 1. Token-by-token streaming is unavailable: the unmodified runner has no partial
    message events, so replies appear only at completion. Needs a runner change.
-2. No live generation speed: this frontend footer has no per-second field. Whole-
-   turn throughput is derivable from supplied `outputTokens` and `durationMs`.
+2. Tokens-per-second is whole-turn throughput (`outputTokens / durationMs`), not
+   a live per-token rate; the runner emits no token-level timestamps to refine it.
 3. Session resume, search, swarm, attachments and advanced slash commands lack
    parity and would require architecture changes beyond this pass.
 4. File-edit diffs cover text files under `/workspace` within size/count bounds;

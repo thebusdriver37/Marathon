@@ -5,6 +5,7 @@ module translates its events for Marathon's existing terminal interface.
 """
 
 import asyncio
+import base64
 import difflib
 import json
 import os
@@ -47,68 +48,85 @@ def _inline(state, *keys):
         value = state.get(key)
         if isinstance(value, bytes):
             value = value.decode("utf-8", "replace")
+        elif isinstance(value, str):
+            # Go serializes []byte inline fields as base64; decode them back to text.
+            try:
+                value = base64.b64decode(value).decode("utf-8", "replace")
+            except (ValueError, UnicodeDecodeError):
+                pass
         if value:
             parts.append(str(value))
     return "".join(parts)
 
 
 def _snapshot(workspace):
+    files, skipped = {}, set()
     if not workspace.is_dir():
-        return {}
-    found = {}
+        return files, skipped
     stack = [(workspace, "")]
-    while stack and len(found) < SNAPSHOT_MAX_FILES:
+    while stack:
         folder, prefix = stack.pop()
         try:
             entries = list(os.scandir(folder))
         except OSError:
             continue
         for entry in entries:
-            if len(found) >= SNAPSHOT_MAX_FILES:
+            if len(files) + len(skipped) >= SNAPSHOT_MAX_FILES:
                 break
             name = entry.name
             if name in SNAPSHOT_IGNORED:
                 continue
             relative = name if not prefix else prefix + "/" + name
             if entry.is_symlink():
-                try:
-                    target = entry.path.resolve()
-                except OSError:
+                target = Path(entry.path).resolve()
+                if not target.is_relative_to(workspace.resolve()):
+                    skipped.add(relative)
                     continue
-                if not target.is_relative_to(workspace):
+                if target.is_dir():
+                    stack.append((target, relative))
                     continue
             elif entry.is_dir(follow_symlinks=False):
                 stack.append((Path(entry.path), relative))
                 continue
-            elif entry.is_file(follow_symlinks=False):
-                if Path(name).suffix in BINARY_SUFFIXES:
+            if Path(name).suffix in BINARY_SUFFIXES:
+                skipped.add(relative)
+                continue
+            try:
+                if entry.stat().st_size > SNAPSHOT_MAX_BYTES:
+                    skipped.add(relative)
                     continue
-                try:
-                    if entry.stat().st_size > SNAPSHOT_MAX_BYTES:
-                        continue
-                    text = Path(entry.path).read_text(encoding="utf-8")
-                except (OSError, UnicodeDecodeError):
-                    continue
-                found[relative] = text
-    return found
+                text = Path(entry.path).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                skipped.add(relative)
+                continue
+            files[relative] = text
+    return files, skipped
 
 
-def _diff_text(before, after):
+def _truncate(body):
+    return body if len(body) <= 4000 else body[:4000] + "\n... (truncated)"
+
+
+def _diff_text(before_files, before_skipped, after_files, after_skipped, workspace):
     changes = []
-    for key in sorted(set(before) | set(after)):
-        old, new = before.get(key, ""), after.get(key, "")
-        if old == new:
-            continue
-        if key not in before:
-            kind = {"type": "add"}
-        elif key not in after:
-            kind = {"type": "delete"}
+    for key in sorted(set(before_files) | set(after_files)):
+        old, new = before_files.get(key, ""), after_files.get(key, "")
+        if key in before_files and key in after_files:
+            if old == new:
+                continue
+            kind, body = {"type": "update"}, _truncate("".join(
+                difflib.unified_diff(old.splitlines(), new.splitlines(), key, key, n=2, lineterm="\n")))
+        elif key in after_files:
+            # Absent before: a genuine add, or an update whose old copy was only skipped
+            # (still present on disk) rather than captured.
+            kind = {"type": "update" if key in before_skipped else "add"}
+            body = _truncate(new)
         else:
-            kind = {"type": "update"}
-        body = "\n".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True),
-                                              key, key, n=2, lineterm=""))
-        if len(body) > 4000:
-            body = body[:4000] + "\n... (truncated)"
+            # Present in the before capture but absent from the after capture. Skip is a
+            # no-op when the file still exists; only a real removal counts as deleted.
+            if key in after_skipped or (workspace / key).is_file():
+                continue
+            kind, body = {"type": "delete"}, _truncate(old)
         changes.append(dict(path="/workspace/" + key, kind=kind, diff=body))
     return changes
 
@@ -260,9 +278,10 @@ class UnrealBridge:
         tool_started = {}
         completed = set()
         workspace = self.trial / "workspace"
-        turn_usage = dict(totalTokens=0, inputTokens=0, cachedInputTokens=0,
-                          cacheWriteInputTokens=0, outputTokens=0, reasoningOutputTokens=0)
-        before = _snapshot(workspace)
+        turn_totals = dict(totalTokens=0, inputTokens=0, cachedInputTokens=0,
+                           cacheWriteInputTokens=0, outputTokens=0, reasoningOutputTokens=0)
+        latest_usage = dict.fromkeys(turn_totals, 0)
+        before_files, before_skipped = _snapshot(workspace)
 
         async def item_event(item, done=True):
             if done:
@@ -332,10 +351,14 @@ class UnrealBridge:
                             breakdown = _breakdown(response["Usage"])
                             totals = self.usage.setdefault(thread["id"], dict.fromkeys(breakdown, 0))
                             for field, value in breakdown.items():
-                                turn_usage[field] += value
+                                turn_totals[field] += value
                                 totals[field] += value
+                            # `last` is the latest single request's usage (the current context size
+                            # the frontend reads); cumulative counts stay in `total`.
+                            latest_usage.clear()
+                            latest_usage.update(breakdown)
                             await self.notify("thread/tokenUsage/updated",
-                                             dict(tags, tokenUsage=dict(total=dict(totals), last=dict(turn_usage),
+                                             dict(tags, tokenUsage=dict(total=dict(totals), last=dict(latest_usage),
                                                                         modelContextWindow=None)))
                         for output in response.get("Output", []):
                             value = output.get("Data", {}) or {}
@@ -403,7 +426,8 @@ class UnrealBridge:
                     item.update(status="failed", aggregatedOutput="No completed tool result received.",
                                 durationMs=int((time.monotonic() - tool_started.get(ident, started)) * 1000))
                     await item_event(item)
-            changes = _diff_text(before, _snapshot(workspace))
+            after_files, after_skipped = _snapshot(workspace)
+            changes = _diff_text(before_files, before_skipped, after_files, after_skipped, workspace)
             if changes:
                 diff_item = dict(type="fileChange", id=str(uuid.uuid4()), changes=changes, status="completed")
                 await item_event(dict(diff_item), False)

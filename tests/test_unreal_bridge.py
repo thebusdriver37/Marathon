@@ -2,13 +2,14 @@
 
 import asyncio
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 from aiohttp import ClientSession, web
-from marathon_app.unreal_bridge import UnrealBridge
+from marathon_app.unreal_bridge import UnrealBridge, SNAPSHOT_MAX_BYTES
 
 
 class UnrealBridgeTests(unittest.IsolatedAsyncioTestCase):
@@ -283,3 +284,99 @@ class UnrealBridgeTests(unittest.IsolatedAsyncioTestCase):
         tool = next(i for i in turn['items'] if i['type'] == 'commandExecution')
         self.assertEqual(tool['status'], 'failed')
         self.assertEqual(tool['aggregatedOutput'], 'No completed tool result received.')
+
+    async def test_inline_tool_output_is_base64_decoded(self):
+        self.output = [
+            {'Kind': 'model_response', 'Data': {'Response': {'Output': [
+                {'Type': 'tool_call', 'ProviderID': 'p', 'Data': {'CallID': 'c', 'Name': 'Bash',
+                 'Arguments': '{"command":"x"}'}}]}}},
+            {'Kind': 'tool_call_status', 'Data': {'CallID': 'c', 'Operations': [
+                {'Status': 'completed', 'State': {'Result': None, 'InlineOut': 'aGVsbG8K'}}]}},
+        ]
+        thread = (await self.rpc('thread/start'))['result']['thread']['id']
+        await self.start(thread)
+        turn = await self.finish()
+        tool = next(i for i in turn['items'] if i['type'] == 'commandExecution' and i['status'] != 'inProgress')
+        self.assertEqual(tool['aggregatedOutput'], 'hello\n')
+
+    async def test_last_usage_is_latest_request_not_accumulated(self):
+        def response(pid, text, inp, out, total):
+            return {'Kind': 'model_response', 'Data': {'Response': {'Usage': {
+                'InputTokens': inp, 'CachedInputTokens': 0, 'OutputTokens': out, 'ReasoningTokens': 0,
+                'Raw': {'total_tokens': total}}, 'Output': [
+                {'Type': 'message', 'ProviderID': pid, 'Data': {'Text': text, 'Phase': 'final_answer'}}]}}}
+        self.output = [response('m1', 'a', 100, 10, 110), response('m2', 'b', 200, 20, 220)]
+        thread = (await self.rpc('thread/start'))['result']['thread']['id']
+        await self.start(thread)
+        await self.finish()
+        usage = [e for e in self.events if e.get('method') == 'thread/tokenUsage/updated']
+        self.assertEqual(usage[0]['params']['tokenUsage']['last']['totalTokens'], 110)
+        self.assertEqual(usage[1]['params']['tokenUsage']['last'],
+                         {'totalTokens': 220, 'inputTokens': 200, 'cachedInputTokens': 0,
+                          'cacheWriteInputTokens': 0, 'outputTokens': 20, 'reasoningOutputTokens': 0})
+        self.assertEqual(usage[1]['params']['tokenUsage']['total']['totalTokens'], 330)
+        self.assertEqual(usage[1]['params']['tokenUsage']['total']['inputTokens'], 300)
+
+    async def test_diff_bodies_follow_frontend_render_contract(self):
+        (self.workspace / 'keep.txt').write_text('one\ntwo\n', encoding='utf-8')
+        path = repr(str(self.workspace))
+        self.code = ('import json\n'
+                     'P=' + path + '\n'
+                     'open(P + "/keep.txt", "w").write("one\\nTWO\\n")\n'
+                     'open(P + "/new.txt", "w").write("fresh line\\n")\n'
+                     'print(json.dumps({"Kind":"model_response","Data":{"TurnID":"t","Response":{"ID":"r",'
+                     '"Stop":"complete","Output":[],"Usage":None,"Failure":None}}}),flush=True)')
+        thread = (await self.rpc('thread/start'))['result']['thread']['id']
+        await self.start(thread, 'edit')
+        turn = await self.finish()
+        change = next(i for i in turn['items'] if i['type'] == 'fileChange')
+        by_path = {c['path']: c for c in change['changes']}
+        # Add carries raw content; update carries a unified patch with @@ hunk headers.
+        self.assertEqual(by_path['/workspace/new.txt']['kind']['type'], 'add')
+        self.assertEqual(by_path['/workspace/new.txt']['diff'], 'fresh line\n')
+        self.assertEqual(by_path['/workspace/keep.txt']['kind']['type'], 'update')
+        self.assertIn('@@', by_path['/workspace/keep.txt']['diff'])
+        self.assertIn('-two', by_path['/workspace/keep.txt']['diff'])
+        self.assertIn('+TWO', by_path['/workspace/keep.txt']['diff'])
+        self.assertNotIn('\n\n', by_path['/workspace/keep.txt']['diff'])
+
+    async def test_symlink_target_is_followed_and_diffed(self):
+        (self.workspace / 'greet.py').write_text('a\n', encoding='utf-8')
+        link = self.workspace / 'link.py'
+        if not os.path.lexists(str(link)):
+            os.symlink('greet.py', str(link))
+        self.assertTrue(link.is_symlink())
+        path = repr(str(self.workspace))
+        self.code = ('import json\n'
+                     'P=' + path + '\n'
+                     'open(P + "/greet.py", "w").write("b\\n")\n'
+                     'print(json.dumps({"Kind":"model_response","Data":{"TurnID":"t","Response":{"ID":"r",'
+                     '"Stop":"complete","Output":[],"Usage":None,"Failure":None}}}),flush=True)')
+        thread = (await self.rpc('thread/start'))['result']['thread']['id']
+        await self.start(thread, 'edit via symlink')
+        turn = await self.finish()
+        self.assertEqual(turn['status'], 'completed')
+        change = next(i for i in turn['items'] if i['type'] == 'fileChange')
+        kinds = {c['path']: c['kind']['type'] for c in change['changes']}
+        self.assertEqual(kinds['/workspace/greet.py'], 'update')
+        self.assertEqual(kinds['/workspace/link.py'], 'update')
+
+    async def test_grown_file_is_skipped_not_deleted(self):
+        (self.workspace / 'big.txt').write_text('a' * 200000, encoding='utf-8')
+        (self.workspace / 'tiny.txt').write_text('t\n', encoding='utf-8')
+        path = repr(str(self.workspace))
+        self.code = ('import json\n'
+                     'P=' + path + '\n'
+                     'open(P + "/big.txt", "w").write("a" * ' + str(SNAPSHOT_MAX_BYTES + 1) + ')\n'
+                     'open(P + "/tiny.txt", "w").write("u\\n")\n'
+                     'print(json.dumps({"Kind":"model_response","Data":{"TurnID":"t","Response":{"ID":"r",'
+                     '"Stop":"complete","Output":[],"Usage":None,"Failure":None}}}),flush=True)')
+        thread = (await self.rpc('thread/start'))['result']['thread']['id']
+        await self.start(thread, 'grow')
+        turn = await self.finish()
+        change = next(i for i in turn['items'] if i['type'] == 'fileChange')
+        paths = {c['path']: c['kind']['type'] for c in change['changes']}
+        self.assertEqual(paths['/workspace/tiny.txt'], 'update')
+        # The grown file still exists but is skipped: it must not appear as a delete.
+        self.assertNotIn('/workspace/big.txt', paths)
+        self.assertNotIn('delete', paths.values())
