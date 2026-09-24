@@ -63,9 +63,14 @@ def _snapshot(workspace):
     files, skipped = {}, set()
     if not workspace.is_dir():
         return files, skipped
+    visited: set[str] = set()
     stack = [(workspace, "")]
     while stack:
         folder, prefix = stack.pop()
+        canonical = str(folder.resolve())
+        if canonical in visited:
+            continue
+        visited.add(canonical)
         try:
             entries = list(os.scandir(folder))
         except OSError:
@@ -92,7 +97,11 @@ def _snapshot(workspace):
                 skipped.add(relative)
                 continue
             try:
-                if entry.stat().st_size > SNAPSHOT_MAX_BYTES:
+                stat_result = entry.stat()
+                if not stat_result.st_mode & 0o100000 == 0o100000:
+                    skipped.add(relative)
+                    continue
+                if stat_result.st_size > SNAPSHOT_MAX_BYTES:
                     skipped.add(relative)
                     continue
                 text = Path(entry.path).read_text(encoding="utf-8")
@@ -117,10 +126,11 @@ def _diff_text(before_files, before_skipped, after_files, after_skipped, workspa
             kind, body = {"type": "update"}, _truncate("".join(
                 difflib.unified_diff(old.splitlines(), new.splitlines(), key, key, n=2, lineterm="\n")))
         elif key in after_files:
-            # Absent before: a genuine add, or an update whose old copy was only skipped
-            # (still present on disk) rather than captured.
-            kind = {"type": "update" if key in before_skipped else "add"}
-            body = _truncate(new)
+            if key in before_skipped:
+                kind, body = {"type": "update"}, _truncate("".join(
+                    difflib.unified_diff([], new.splitlines(), key, key, n=2, lineterm="\n")))
+            else:
+                kind, body = {"type": "add"}, _truncate(new)
         else:
             # Present in the before capture but absent from the after capture. Skip is a
             # no-op when the file still exists; only a real removal counts as deleted.
@@ -131,20 +141,20 @@ def _diff_text(before_files, before_skipped, after_files, after_skipped, workspa
     return changes
 
 
-def new_thread():
+def new_thread(model=MODEL, effort="medium"):
     ident = str(uuid.uuid4())
     now = int(time.time())
     return dict(id=ident, sessionId=ident, preview="", ephemeral=False,
-                modelProvider="marathon-local", model=MODEL, reasoningEffort="medium",
+                modelProvider="marathon-local", model=model, reasoningEffort=effort,
                 createdAt=now, updatedAt=now, status={"type": "idle"}, cwd="/workspace",
                 cliVersion="unreal-prototype", source="cli", projectId=None, turns=[])
 
 
-def settings(thread):
-    return dict(thread=thread, model=MODEL, modelProvider="marathon-local",
+def settings(thread, model=None, effort=None):
+    return dict(thread=thread, model=model or thread["model"], modelProvider="marathon-local",
                 cwd="/workspace", approvalPolicy="never", approvalsReviewer="user",
                 sandbox={"type": "externalSandbox", "networkAccess": "restricted"},
-                reasoningEffort="medium")
+                reasoningEffort=effort or thread["reasoningEffort"])
 
 
 class UnrealBridge:
@@ -158,6 +168,8 @@ class UnrealBridge:
         self.active = None
         self.ws = None
         self.usage = {}
+        self.model = MODEL
+        self.effort = "medium"
 
     async def notify(self, method, params):
         if self.ws is not None and not self.ws.closed:
@@ -201,19 +213,28 @@ class UnrealBridge:
         if method == "account/read":
             return dict(account=None, requiresOpenaiAuth=False)
         if method == "config/read":
-            return dict(config={"model": MODEL, "model_provider": "marathon-local",
-                                "model_reasoning_effort": "medium", "web_search": "disabled",
+            return dict(config={"model": self.model, "model_provider": "marathon-local",
+                                "model_reasoning_effort": self.effort, "web_search": "disabled",
                                 "approval_policy": "never",
                                 "projects": {"/workspace": {"trust_level": "trusted"}}}, origins={}, layers=[])
+        if method == "config/batchWrite":
+            return self._handle_batch_write(params)
+        if method in ("config/mcpReconnect", "config/mcpStartup"):
+            return {"ok": True}
         if method == "configRequirements/read":
             return {"requirements": None}
         if method == "environment/info":
             return {"shell": {"name": "sh", "path": "/bin/sh"}, "cwd": "file:///workspace"}
         if method == "model/list":
-            return {"data": [dict(id=MODEL, model=MODEL, displayName="Swift/Qwen merge - Unreal",
-                                 description="Local Unreal engine prototype", hidden=False,
-                                 supportedReasoningEfforts=[{"reasoningEffort": "medium", "description": "Medium"}],
-                                 defaultReasoningEffort="medium", isDefault=True)], "nextCursor": None}
+            efforts = [{"reasoningEffort": "none", "description": "No reasoning"},
+                       {"reasoningEffort": "low", "description": "Fast, focused reasoning"},
+                       {"reasoningEffort": "medium", "description": "Balanced reasoning"},
+                       {"reasoningEffort": "xhigh", "description": "Deep reasoning"}]
+            return {"data": [dict(id=self.model, model=self.model,
+                                 displayName="Marathon local (Unreal)",
+                                 description="Local merge via Unreal agent engine", hidden=False,
+                                 supportedReasoningEfforts=efforts,
+                                 defaultReasoningEffort=self.effort, isDefault=True)], "nextCursor": None}
         if method == "collaborationMode/list":
             return {"data": []}
         if method in ("skills/list", "mcpServerStatus/list", "experimentalFeature/list", "app/list"):
@@ -221,9 +242,10 @@ class UnrealBridge:
         if method == "hooks/list":
             return {"data": []}
         if method == "thread/start":
-            thread = new_thread()
+            self._load_persisted_config()
+            thread = new_thread(self.model, self.effort)
             self.threads[thread["id"]] = thread
-            return settings(thread)
+            return settings(thread, self.model, self.effort)
         if method == "thread/list":
             return {"data": list(self.threads.values()), "nextCursor": None}
         if method == "thread/loaded/list":
@@ -259,16 +281,50 @@ class UnrealBridge:
             inputs = params.get("input", [])
             if not inputs or any(i.get("type") != "text" for i in inputs):
                 raise ValueError("This prototype supports text input only.")
-            if params.get("model") not in (None, MODEL):
-                raise ValueError("This prototype uses the local merge only.")
-            if params.get("effort") not in (None, "medium"):
-                raise ValueError("This prototype keeps medium reasoning enabled.")
+            if params.get("model") not in (None, self.model):
+                raise ValueError("Model changed via config/batchWrite; this turn uses " + self.model)
+            if params.get("effort") not in (None, self.effort):
+                raise ValueError("Reasoning effort changed via config/batchWrite; this turn uses " + self.effort)
             turn = dict(id=str(uuid.uuid4()), items=[], status="inProgress", error=None,
                         startedAt=int(time.time()), completedAt=None, durationMs=None)
             thread["turns"].append(turn)
             self.active = asyncio.create_task(self.execute(thread, turn, inputs))
             return {"turn": turn}
         raise NotImplementedError(method)
+
+    def _handle_batch_write(self, params):
+        """Validate and apply supported key=value writes; persist to trial state."""
+        changes = params if isinstance(params, dict) else {}
+        for key in ("model", "model_reasoning_effort"):
+            if key in changes:
+                value = changes[key]
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError(f"{key} requires a non-empty string")
+                if key == "model":
+                    self.model = value.strip()
+                elif key == "model_reasoning_effort":
+                    if value.strip() not in ("none", "low", "medium", "xhigh"):
+                        raise ValueError(f"Unsupported reasoning effort: {value}")
+                    self.effort = value.strip()
+        snapshot = {"model": self.model, "model_reasoning_effort": self.effort}
+        config_file = self.trial / "config.json"
+        try:
+            config_file.write_text(json.dumps(snapshot), encoding="utf-8")
+        except OSError:
+            pass
+        return {"config": snapshot}
+
+    def _load_persisted_config(self):
+        """Restore model/effort from a previous run's persisted config."""
+        config_file = self.trial / "config.json"
+        try:
+            data = json.loads(config_file.read_text(encoding="utf-8"))
+            if isinstance(data.get("model"), str):
+                self.model = data["model"]
+            if data.get("model_reasoning_effort") in ("none", "low", "medium", "xhigh"):
+                self.effort = data["model_reasoning_effort"]
+        except (OSError, json.JSONDecodeError):
+            pass
 
     async def execute(self, thread, turn, inputs):
         proc = None
@@ -327,7 +383,7 @@ class UnrealBridge:
             self.current.clear()
             self.current.update(folder=folder, requests=[])
             request = dict(prompt="\n".join(i["text"] for i in inputs),
-                           session_id=thread["id"], thinking_level="medium", max_attempts=1)
+                           session_id=thread["id"], thinking_level=self.effort, max_attempts=1)
             thread["preview"] = thread["preview"] or request["prompt"][:120]
             command = ["/unreal", "-workspace", "/workspace", "-session-directory",
                        "/state/sessions", json.dumps(request)]

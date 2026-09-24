@@ -27,7 +27,7 @@ async def run_tui(out, sandbox, current):
                    '-c', 'analytics.enabled=false', '-c', 'feedback.enabled=false',
                    '-c', 'web_search="disabled"', '-c', 'model_reasoning_effort="medium"',
                    '-c', 'projects."/workspace".trust_level="trusted"',
-                   '-c', 'tui.status_line=["model-with-reasoning","current-dir","used-tokens","total-input-tokens","total-output-tokens"]']
+                   '-c', 'tui.status_line=["model-with-reasoning","current-dir","tokens-per-second","context-tokens","used-tokens","total-input-tokens","total-output-tokens"]']
         print('\nUnreal engine prototype. Isolated workspace: ' + str(trial / 'workspace'), flush=True)
         print('Text, Bash, native file-edit diffs, tool activity and token totals. No internet or personal files; not full feature parity.', flush=True)
         print('Exit with /quit to release the worker, then rerun "marathon unreal". Stock remote-server reconnect hints do not apply.', flush=True)

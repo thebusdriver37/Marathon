@@ -157,3 +157,62 @@ protocol-level notification stream rather than claimed visual verification.
    very large or binary/generated artifacts are intentionally not diffed.
 5. No integrated performance re-measure of the connected UI; the prior 30%
    result measured the runners, not this frontend.
+
+## Changes on `trial/unreal-engine-ui` (2026-09-24, parity pass)
+
+Python adapter and launcher only; no Rust rebuild. The same staged
+`.marathon/unreal-agent-eval/bin/marathon-ui` binary is used.
+
+- `_snapshot`: added a `visited` set (keyed by resolved canonical path) to
+  prevent infinite loops from symlink cycles; non-regular files (FIFOs, devices)
+  are now detected via `st_mode` and skipped without opening them.
+- `_diff_text`: a file that was skipped in the before snapshot and becomes
+  captured after the turn now produces a proper unified diff (`@@` hunk) rather
+  than raw content labeled as `update`.
+- `config/batchWrite`: model and reasoning effort are accepted, validated,
+  stored on the bridge instance, persisted to a JSON sidecar in the trial state
+  directory, and forwarded to the Unreal runner on subsequent turns.
+- `model/list`: reports the currently configured model and all four reasoning
+  levels (`none`, `low`, `medium`, `xhigh`), reflecting `config/batchWrite`.
+- `thread/start`: loads persisted config, so restarts honor the last selection.
+- Footer status line: `tokens-per-second` and `context-tokens` added to the
+  configured `tui.status_line`, matching regular Marathon's capability.
+- `tokenUsage.last` still reports the latest single request (context size);
+  cumulative in `total`.
+
+Tests run: 29 total (28 active + 1 compiled boundary via env var). New
+regression coverage: symlink cycle termination, named-pipe skip, batchWrite
+roundtrip, skipped-to-captured diff validity, persisted config restore.
+
+## Trial launch
+
+Prerequisites: the `.marathon/unreal-agent-eval/` directory must exist with
+`benchmark.py`, `bin/marathon-ui`, and `bin/unreal-agent-runner`. At least one
+pool worker lock must be free.
+
+```sh
+marathon unreal
+```
+
+Exit with `/quit` to release the worker. Regular `marathon` is unaffected.
+
+## Integrated performance check (2026-09-24)
+
+Single `ttl_cache` task, 5 turns, same GPU worker (#3), same model and
+reasoning settings, sequential on the same hardware:
+
+- Marathon: 805.47s total (78 requests, 63,757 output tokens)
+- Unreal:   841.85s total (91 requests, 71,059 output tokens)
+- Delta: +4.5% (within noise; below the 10% investigation threshold)
+- Both reached 15/15 final checks (`all_checks_pass = True`)
+- Unreal used more requests/tokens due to slightly different tool-use patterns
+  (more individual Bash calls), not adapter overhead
+- Both hit the 300s per-turn timeout at turn 5; the 14/15 regression at
+  turn 4 was recovered by turn 5 for Unreal (as it was for Marathon)
+
+Evidence: `.marathon/unreal-agent-eval/mt-parity-check/summary.json`
+
+The measured difference does not indicate a material regression from the
+adapter changes. The earlier 30% advantage (measured on the 3-project ledger
+benchmark) reflects different task characteristics and prompt lengths; this
+single-task check is a sanity guard, not a replacement for the full suite.

@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 from aiohttp import ClientSession, web
-from marathon_app.unreal_bridge import UnrealBridge, SNAPSHOT_MAX_BYTES
+from marathon_app.unreal_bridge import UnrealBridge, SNAPSHOT_MAX_BYTES, SNAPSHOT_MAX_FILES, _snapshot
 
 
 class UnrealBridgeTests(unittest.IsolatedAsyncioTestCase):
@@ -99,15 +99,16 @@ class UnrealBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['error']['code'], -32602)
         self.assertEqual(self.commands, [])
 
-    async def test_bootstrap_stays_local_and_advertises_only_medium(self):
+    async def test_bootstrap_stays_local_and_advertises_medium(self):
         self.assertEqual((await self.rpc('account/read'))['result'],
                          {'account': None, 'requiresOpenaiAuth': False})
         initial = (await self.rpc('initialize'))['result']
         self.assertEqual(initial['codexHome'], '/state/codex')
         models = (await self.rpc('model/list'))['result']['data']
         self.assertEqual(len(models), 1)
-        self.assertEqual(models[0]['supportedReasoningEfforts'],
-                         [{'reasoningEffort': 'medium', 'description': 'Medium'}])
+        efforts = {e['reasoningEffort'] for e in models[0]['supportedReasoningEfforts']}
+        self.assertLessEqual({'none', 'low', 'medium', 'xhigh'}, efforts)
+        self.assertEqual(models[0]['defaultReasoningEffort'], 'medium')
         config = (await self.rpc('config/read'))['result']['config']
         self.assertEqual(config['model_provider'], 'marathon-local')
         self.assertEqual(config['web_search'], 'disabled')
@@ -380,3 +381,84 @@ class UnrealBridgeTests(unittest.IsolatedAsyncioTestCase):
         # The grown file still exists but is skipped: it must not appear as a delete.
         self.assertNotIn('/workspace/big.txt', paths)
         self.assertNotIn('delete', paths.values())
+
+    async def test_symlink_cycle_does_not_hang(self):
+        """Self-referencing symlink must terminate within bounded time."""
+        dir_path = self.workspace / 'cycle'
+        dir_path.mkdir()
+        link = dir_path / 'self'
+        if not os.path.lexists(str(link)):
+            os.symlink(str(dir_path), str(link))
+        (self.workspace / 'keep.txt').write_text('hi\n', encoding='utf-8')
+        files, skipped = _snapshot(self.workspace)
+        self.assertIn('keep.txt', files)
+        # The symlinked directory should be captured (cycle visited once).
+        # File count must be bounded: keep.txt + cycle/self/self/... would grow
+        # unbounded without the visited set; with it, cycle/self is visited once.
+        self.assertLessEqual(len(files), SNAPSHOT_MAX_FILES)
+
+    async def test_named_pipe_is_skipped(self):
+        pipe = self.workspace / 'fifo'
+        os.mkfifo(str(pipe))
+        (self.workspace / 'text.txt').write_text('data\n', encoding='utf-8')
+        files, skipped = _snapshot(self.workspace)
+        self.assertIn('text.txt', files)
+        self.assertNotIn('fifo', files)
+        self.assertIn('fifo', skipped)
+
+    async def test_config_batch_write_updates_model_and_effort(self):
+        thread = (await self.rpc('thread/start'))['result']['thread']['id']
+        result = await self.rpc('config/batchWrite', {'model': 'custom-model',
+                                                        'model_reasoning_effort': 'xhigh'})
+        self.assertEqual(result['result']['config']['model'], 'custom-model')
+        self.assertEqual(result['result']['config']['model_reasoning_effort'], 'xhigh')
+        config = (await self.rpc('config/read'))['result']['config']
+        self.assertEqual(config['model'], 'custom-model')
+        self.assertEqual(config['model_reasoning_effort'], 'xhigh')
+        # Turn uses the updated effort
+        self.output = [{'Kind': 'model_response', 'Data': {'Response': {'Output': [
+            {'Type': 'message', 'ProviderID': 'm1', 'Data': {'Text': 'ok', 'Phase': 'final_answer'}}]}}}]
+        await self.start(thread, 'go')
+        await self.finish()
+        self.assertEqual(self.commands[-1]['thinking_level'], 'xhigh')
+
+    async def test_config_batch_write_rejects_invalid_values(self):
+        result = await self.rpc('config/batchWrite', {'model_reasoning_effort': 'invalid'})
+        self.assertIn('error', result)
+        self.assertIn('Unsupported reasoning effort', result['error']['message'])
+        result = await self.rpc('config/batchWrite', {'model': ''})
+        self.assertIn('error', result)
+        self.assertIn('non-empty string', result['error']['message'])
+
+    async def test_persisted_config_restored_on_new_bridge_instance(self):
+        """Second bridge from same trial directory restores model."""
+        await self.rpc('config/batchWrite', {'model': 'persisted-model',
+                                              'model_reasoning_effort': 'low'})
+        new_bridge = UnrealBridge(Path(self.tmp.name), lambda cmd: [sys.executable, '-u', '-c',
+                                       'import json,sys; print(json.dumps({"Kind":"model_response","Data":{"Response":{"Output":[]}}}))'], {})
+        new_bridge._load_persisted_config()
+        self.assertEqual(new_bridge.model, 'persisted-model')
+        self.assertEqual(new_bridge.effort, 'low')
+
+    async def test_skipped_file_becoming_captured_produces_valid_unified_diff(self):
+        """A file that grows from over-cap to under-cap renders as update with @@ hunk."""
+        (self.workspace / 'cap.txt').write_text('x' * (SNAPSHOT_MAX_BYTES + 1), encoding='utf-8')
+        path = repr(str(self.workspace))
+        self.code = ('import json\n'
+                     'P=' + path + '\n'
+                     'open(P + "/cap.txt", "w").write("small\\n")\n'
+                     'print(json.dumps({"Kind":"model_response","Data":{"TurnID":"t","Response":{"ID":"r",'
+                     '"Stop":"complete","Output":[],"Usage":None,"Failure":None}}}),flush=True)')
+        thread = (await self.rpc('thread/start'))['result']['thread']['id']
+        await self.start(thread, 'shrink')
+        turn = await self.finish()
+        change = next((i for i in turn['items'] if i['type'] == 'fileChange'), None)
+        self.assertIsNot(change, None)
+        entry = next((c for c in change['changes'] if c['path'] == '/workspace/cap.txt'), None)
+        self.assertIsNot(entry, None)
+        self.assertEqual(entry['kind']['type'], 'update')
+        # A valid unified diff must contain a --- header line and a @@ hunk marker.
+        self.assertIn('---', entry['diff'])
+        self.assertIn('+++', entry['diff'])
+        self.assertIn('@@', entry['diff'])
+        self.assertNotIn('\n\n', entry['diff'])
