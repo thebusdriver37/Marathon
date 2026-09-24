@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import subprocess
 import json
 import os
 import sys
@@ -298,6 +299,7 @@ def build_parser() -> argparse.ArgumentParser:
             "exec",
             "hermes",
             "direct",
+            "unreal",
             "remote",
             "remote-host",
             "tune",
@@ -338,6 +340,18 @@ def _relaunch_as_instance(name: str, argv: list[str] | None, session_home: Path)
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "unreal":
+        prototype = Path(__file__).resolve().parents[1] / ".marathon/unreal-agent-eval/benchmark.py"
+        if args.targets or args.instance:
+            Console().print("Unreal prototype currently uses its own isolated workspace; no extra arguments supported.")
+            return 2
+        if not prototype.is_file() or not (prototype.parent / "bin/marathon-ui").is_file():
+            Console().print("Unreal prototype is not installed on this machine.")
+            return 2
+        result = subprocess.call([sys.executable, str(prototype), "--tui"])
+        Console().print("Unreal prototype closed. Restart with: marathon unreal\n"
+                        "The stock remote-server reconnect hints above do not apply to this prototype.")
+        return result
     inherited_home = os.environ.pop("_MARATHON_SESSION_HOME", None)
     session_home = Path(inherited_home) if inherited_home else None
     original_arguments = sys.argv[1:] if argv is None else argv

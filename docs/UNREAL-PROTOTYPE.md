@@ -1,0 +1,143 @@
+# Unreal engine prototype
+
+This opt-in local prototype connects Marathon's actual terminal UI directly to
+Unreal through an app-server protocol adapter. It does not put Unreal inside
+Codex's model/tool loop. llama.cpp, the promoted merge, its drafter, medium
+reasoning and the worker reservation mechanism stay in place.
+
+## Launch
+
+On the machine with the staged experiment installed:
+
+```sh
+marathon unreal
+```
+
+Normal `marathon` keeps its existing engine and installed frontend binary.
+The prototype uses its separately built `marathon-ui` binary under
+`.marathon/unreal-agent-eval/bin/`. It requires the staged runner, bridge and
+benchmark runtime support in that directory; this is not a standalone release.
+
+Each launch creates an isolated workspace, prints its actual host path, and
+leases an available local worker. The model loads on the first message, not
+before the UI opens. Copy only files you want the agent to use into that
+workspace. The UI sees it as `/workspace`. Network namespaces block
+internet access, and the only inference route is the existing local bridge.
+Neither user home directories nor existing Marathon/Codex conversations are
+mounted. The model may execute commands without individual approvals inside
+this limited sandbox; it cannot grant itself wider access.
+
+## Current scope
+
+Visible now in the terminal UI:
+
+- Text turns, Unreal's native tool execution and replies.
+- Per-tool activity: command name, in-progress marker, aggregated stdout/stderr,
+  exit code and per-command duration, and success/failure/cancel state. Non-
+  terminal heartbeats and terminal results reconcile on one stable call id.
+- Reasoning summaries and final-answer text, delivered as the runner emits them.
+- Native file-edit diffs: created/modified/deleted files appear as `fileChange`
+  items with bounded unified diffs, plus an aggregated turn diff. Snapshots are
+  scoped to the writable `/workspace`, text files only, size- and count-bounded,
+  skipping caches, binaries and symlinks that escape the workspace.
+- Real token usage in the footer (`used`, `in`, `out`): cumulative totals per
+  thread and per-turn `last` values, taken from the runner's `Usage` records.
+- Multi-turn memory using Unreal session IDs, fresh threads and interruption.
+
+Honest limits:
+
+- Replies render as whole completed model messages, not token-by-token. The
+  unmodified runner emits whole `model_response` items and ignores partial
+  messages, so no per-token stream exists to forward. Deltas are not faked.
+- This frontend's footer has no live tokens-per-second field. Real `outputTokens`
+  and turn `durationMs` are supplied, so whole-turn throughput is the
+  `outputTokens / durationMs` ratio of the last turn (an end-of-turn value, not a
+  live generation rate). Generation-only speed is not separated from tool time.
+- Some stock slash commands and the printed remote-server reconnect hint do not
+  apply. Exit cancels the active work and releases the leased worker; relaunch
+  with `marathon unreal`.
+
+Still unsupported: existing Marathon session migration, cross-launch resume UI,
+swarm, attachments, internet tools and full slash-command parity. Unsupported RPC
+operations return explicit errors rather than claiming success.
+
+Session/model-request diagnostics are stored within the private `chat-PID/`
+directory. Treat those files as private once used for real conversations.
+They are separate from normal Marathon sessions. No private sessions should
+be read to debug this mode; use fresh synthetic prompts instead.
+
+## Security and rollback
+
+Patch 029 permits only `unix:///bridge/ui.sock`, and only when the launcher
+sets `MARATHON_UNREAL_UI=1`. Other Unix endpoints and every network endpoint
+remain blocked by the local-only frontend. The launcher exposes the socket
+inside its private sandbox; there is no external Codex server connection.
+
+Exit the prototype to stop its runner and unload/release its owned worker.
+Run normal `marathon` to return to the existing experience. No production
+model configuration or default engine is changed.
+
+All staged binaries and per-launch artifacts remain in the existing ignored
+experiment directory. Removing that directory disables this prototype without
+uninstalling normal Marathon. The tracked adapter and opt-in command can be
+removed independently if the experiment is abandoned.
+
+## Verification on 2026-09-23
+
+The actual terminal UI booted against the Unix-socket adapter. A synthetic
+prompt asked Unreal to write `kumquat` into `proof.txt` and read it back; the
+file was independently checked. A follow-up without tools recalled the same
+word. `/quit` exited normally and the leased GPU returned to 15 MiB used.
+Ten Python integration/launch tests passed, including compiled-binary rejection
+of network endpoints and non-designated Unix sockets. The production frontend
+hash stayed unchanged. The prototype binary was linked with `-C lto=off`;
+no integrated performance benchmark has been run.
+
+## Changes on `trial/unreal-engine-ui` (2026-09-24)
+
+Pass 1 of the usability trial, Python adapter and launcher only. No Rust
+rebuild; the same `.marathon/unreal-agent-eval/bin/marathon-ui` binary is used.
+
+- Adapter now maps the real runner event schema and emits `startedAtMs` /
+  `completedAtMs` on item lifecycle notifications, which the frontend requires.
+- Tool status uses the runner's one-letter `canceled` spelling and reconciles
+  non-terminal heartbeats against the terminal result on a stable call id.
+- Tool output now falls back to inline stdout/stderr tails and surfaces
+  `TerminalError` and the call-status error when the structured result is empty.
+- Token usage is wired through `thread/tokenUsage/updated`, so the footer shows
+  real `in` / `out` / `used`; the launcher selects those status-line items.
+- Bounded workspace snapshot diffs become native `fileChange` items plus a
+  `turn/diff/updated` aggregate; a Bash write is rendered as a diff, not as a
+  fake native patch event.
+- Interrupt and disconnect still cancel the runner and mark unclosed tools
+  failed with an explicit reason.
+
+Tests actually run (CPU-only, no GPU, no private sessions):
+`.marathon/venv/bin/python -m unittest discover -s tests -p 'test_unreal*.py'`
+=> 18 tests OK; the opt-in compiled boundary test also passed with
+`MARATHON_UNREAL_TEST_BIN` set to the staged `marathon-ui`. New synthetic cases
+cover tool start/output/success/failure, multiple calls with stable ids,
+canceled operations, non-terminal heartbeats, present vs absent usage,
+reasoning summaries, file add/update/delete diffs, and interrupt with an
+unclosed tool. Normal `marathon` was left running and unchanged.
+
+The end-to-end two-turn capture ran against the adapter with the real event
+schema on all CPUs (all three pool workers held live locks, so no free GPU was
+available for a pixel capture). Both interfaces completed 2/2 turns. The Unreal
+adapter rendered, per turn: tool activity with exit codes, cumulative token
+totals, native unified file-edit diffs, and a completed status with duration.
+No screenshots: the environment is a headless PTY, so the comparison uses the
+protocol-level notification stream rather than claimed visual verification.
+
+## Remaining gaps, by impact
+
+1. Token-by-token streaming is unavailable: the unmodified runner has no partial
+   message events, so replies appear only at completion. Needs a runner change.
+2. No live generation speed: this frontend footer has no per-second field. Whole-
+   turn throughput is derivable from supplied `outputTokens` and `durationMs`.
+3. Session resume, search, swarm, attachments and advanced slash commands lack
+   parity and would require architecture changes beyond this pass.
+4. File-edit diffs cover text files under `/workspace` within size/count bounds;
+   very large or binary/generated artifacts are intentionally not diffed.
+5. No integrated performance re-measure of the connected UI; the prior 30%
+   result measured the runners, not this frontend.
