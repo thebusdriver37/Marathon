@@ -115,36 +115,48 @@ class Monitor:
 
 class ProfileWorker(ScratchWorker):
     def __init__(self, root, args):
+        if args.sampler_preload and (args.nsys or not args.sampler_preload.is_file()):
+            raise ValueError('Sampler A/B runs require an existing adapter and no Nsight tracing')
         self.production_bytes = PRODUCTION.read_bytes()
         self.nsys = args.nsys
         config = PRODUCTION
-        if args.nsys:
+        if args.nsys or args.sampler_preload:
             entry = yaml.safe_load(self.production_bytes)['models']['marathon-qwen3.8-27b-uncensored-3']
             argv = shlex.split(entry['cmd'])
-            index = argv.index(DEPLOYED_IMAGE)
-            argv[index:index] = ['--volume', str(args.nsys.resolve()) + ':/nsys:ro',
-                '--volume', str(root.resolve()) + ':/profile', '--env', 'LD_PRELOAD=',
-                '--env', 'TMPDIR=/profile',
-                '--cap-add', 'SYS_PTRACE', '--security-opt', 'seccomp=unconfined',
-                '--entrypoint', '/nsys/target-linux-x64/nsys']
-            if args.cpu_sampling:
+            if args.sampler_preload:
                 index = argv.index(DEPLOYED_IMAGE)
-                argv[index:index] = ['--cap-add', 'PERFMON']
-            index = argv.index(DEPLOYED_IMAGE) + 1
-            sampling = ['--sample=process-tree', '--cpuctxsw=process-tree', '--backtrace=dwarf',
-                        '--sampling-period=11200000'] if args.cpu_sampling else ['--sample=none', '--cpuctxsw=none']
-            argv[index:index] = ['profile', *sampling, '--trace=cuda,nvtx,osrt',
-                '--cuda-graph-trace=' + args.graph_trace, '--osrt-threshold=10000',
-                '--env-var=LD_PRELOAD=/app/libdraft-ubatch.so:/app/libq8-compact.so',
-                '--output=/profile/runtime', '--force-overwrite=false', '--wait=primary',
-                '/app/llama-server']
+                argv[index:index] = ['--volume', str(args.sampler_preload.resolve()) + ':/app/libfast-topk.so:ro',
+                    '--env', 'LD_PRELOAD=/app/libfast-topk.so:/app/libdraft-ubatch.so:/app/libq8-compact.so']
+            if args.nsys:
+                argv = self.with_nsight(argv, root, args)
             config = root.with_suffix('.launch.yaml')
             if config.exists():
                 raise ValueError('Choose a new launch configuration path')
             config.write_text(yaml.safe_dump({'models': {'marathon-qwen3.8-27b-uncensored-3': {**entry, 'cmd': shlex.join(argv)}}}))
         profile = dict(depth=8, ubatch=256, context=196000, draft_ubatch=64, draft_p_min=0)
         super().__init__(root, profile, image=DEPLOYED_IMAGE, config=config, alias='runtime-study',
-                         sampling={'seed': 424242, 'temp': 0, 'top-p': .95, 'top-k': 20})
+                         sampling={'seed': 424242, 'temp': args.temperature, 'top-p': .95, 'top-k': args.top_k})
+
+    @staticmethod
+    def with_nsight(argv, root, args):
+        index = argv.index(DEPLOYED_IMAGE)
+        argv[index:index] = ['--volume', str(args.nsys.resolve()) + ':/nsys:ro',
+            '--volume', str(root.resolve()) + ':/profile', '--env', 'LD_PRELOAD=',
+            '--env', 'TMPDIR=/profile',
+            '--cap-add', 'SYS_PTRACE', '--security-opt', 'seccomp=unconfined',
+            '--entrypoint', '/nsys/target-linux-x64/nsys']
+        if args.cpu_sampling:
+            index = argv.index(DEPLOYED_IMAGE)
+            argv[index:index] = ['--cap-add', 'PERFMON']
+        index = argv.index(DEPLOYED_IMAGE) + 1
+        sampling = ['--sample=process-tree', '--cpuctxsw=process-tree', '--backtrace=dwarf',
+                    '--sampling-period=11200000'] if args.cpu_sampling else ['--sample=none', '--cpuctxsw=none']
+        argv[index:index] = ['profile', *sampling, '--trace=cuda,nvtx,osrt',
+            '--cuda-graph-trace=' + args.graph_trace, '--osrt-threshold=10000',
+            '--env-var=LD_PRELOAD=/app/libdraft-ubatch.so:/app/libq8-compact.so',
+            '--output=/profile/runtime', '--force-overwrite=false', '--wait=primary',
+            '/app/llama-server']
+        return argv
 
     def http(self, *args, **kwargs):
         if PRODUCTION.read_bytes() != self.production_bytes:
@@ -185,6 +197,9 @@ def main():
     parser.add_argument('--nsys', type=Path, help='Extracted Nsight installation root, containing target-linux-x64')
     parser.add_argument('--graph-trace', choices=['graph', 'node'], default='graph')
     parser.add_argument('--cpu-sampling', action='store_true', help='Sample only the isolated worker process tree using container PERFMON capability')
+    parser.add_argument('--sampler-preload', type=Path, help='Qualified experimental CPU sampler adapter')
+    parser.add_argument('--temperature', type=float, default=0)
+    parser.add_argument('--top-k', type=int, default=20)
     parser.add_argument('--cases', nargs='+', choices=['cache', 'orders'], default=['cache', 'orders'])
     parser.add_argument('--stages', type=int, choices=[1, 2], default=2)
     parser.add_argument('--phase-timeout', type=int, default=240)
@@ -197,6 +212,8 @@ def main():
         parser.error('Nsight binary missing')
     if args.cpu_sampling and not args.nsys:
         parser.error('--cpu-sampling requires --nsys')
+    if args.sampler_preload and (args.nsys or not args.sampler_preload.is_file()):
+        parser.error('Sampler A/B runs require an existing adapter and no Nsight tracing')
     spec = importlib.util.spec_from_file_location('short_agent', HARNESS)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -256,6 +273,7 @@ def main():
         worker.launch()
         dump(worker.out / 'profile-protocol.json', dict(
             nsys=str(args.nsys) if args.nsys else None, graph_trace=args.graph_trace, cpu_sampling=args.cpu_sampling,
+            sampler_preload_sha256=hashlib.sha256(args.sampler_preload.read_bytes()).hexdigest() if args.sampler_preload else None,
             phases=args.stages, cases=args.cases, scope=__doc__,
             production_config_sha256=hashlib.sha256(worker.production_bytes).hexdigest(),
             harness_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
