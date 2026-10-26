@@ -4079,5 +4079,9 @@
     "common_speculative_init_result: failed to create MTP context",
     "srv    load_model: failed to create MTP context",
     "srv  llama_server: exiting due to model loading error"
-  ]
+  ],
+  "follow_up": {
+    "report": "DRAFT_RUNTIME_REFINEMENT_2026-10-25.md",
+    "note": "The expanded screen supersedes the initial blanket rejection of wider drafts. Both width-8 variants have positive average decode gains; the draft-only microbatch adapter also preserves prompt processing performance. See the follow-up for regressions, independent grades, and app timings."
+  }
 }
