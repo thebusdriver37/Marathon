@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shlex
@@ -25,6 +26,7 @@ from marathon_app.pool import acquire_pool_worker, release_pool_worker
 import yaml
 
 IMAGE = 'sha256:8af4fa77e493f6765b7c66d4f6cbfb673e0add0919b470c11526e08d54365e04'
+DEPLOYED_IMAGE = 'sha256:d7934e214a6604aa22ed564e454d8be70e3e79c9c8d40b5f46151398c396921a'
 PROFILES = {
     'baseline': dict(depth=6, ubatch=256, context=196000),
     'seven': dict(depth=7, ubatch=256, context=196000),
@@ -46,7 +48,14 @@ def dump(path, data):
 
 
 class ScratchWorker:
-    def __init__(self, root, profile, *, gpu=3, preload=None, alias='synthetic-draft-screen', sampling=None, config=Path('/home/deforest/Documents/DEV/gpu-control/llama-swap/config.yaml')):
+    def __init__(self, root, profile, *, gpu=3, preload=None, alias='synthetic-draft-screen', sampling=None, image=None, config=Path('/home/deforest/Documents/DEV/gpu-control/llama-swap/config.yaml')):
+        self.image = image or IMAGE
+        if self.image not in {IMAGE, DEPLOYED_IMAGE}:
+            raise ValueError('Unqualified runtime image')
+        if 'draft_p_min' in profile:
+            value = profile['draft_p_min']
+            if not math.isfinite(value) or not 0 <= value <= 1:
+                raise ValueError('Draft confidence cutoff must be finite and between zero and one')
         self.out = Path(root).resolve()
         if self.out.is_relative_to(ROOT):
             raise ValueError('Raw evidence must be outside the repository')
@@ -57,8 +66,10 @@ class ScratchWorker:
         if set(self.sampling) - {'seed', 'temp', 'top-p', 'top-k'}:
             raise ValueError('Unsupported sampling override')
         self.preload = Path(preload).resolve(strict=True) if preload else None
-        if 'draft_ubatch' in profile and self.preload is None:
+        if 'draft_ubatch' in profile and self.preload is None and self.image != DEPLOYED_IMAGE:
             raise ValueError('Draft-only microbatch experiments require --preload')
+        if self.image == DEPLOYED_IMAGE and profile.get('draft_ubatch', 64) != 64 and self.preload is None:
+            raise ValueError('Packaged adapter uses draft microbatch 64')
         self.original = config.read_bytes()
         self.name = f'marathon-draft-study-{gpu}'
         self.base = 'http://127.0.0.1:19979'
@@ -87,7 +98,7 @@ class ScratchWorker:
         for key, value in entry.get('macros', {}).items():
             command = command.replace('${' + key + '}', str(value))
         argv = shlex.split(command)
-        if IMAGE not in argv or argv[:2] != ['docker', 'run']:
+        if self.image not in argv or argv[:2] != ['docker', 'run']:
             raise RuntimeError('This study requires the qualified pinned runtime image')
         names = subprocess.check_output(['docker', 'ps', '-a', '--format', '{{.Names}}'], text=True).splitlines()
         if self.name in names or 'llama-swap-' + self.model in names:
@@ -96,6 +107,12 @@ class ScratchWorker:
         argv[argv.index('--alias') + 1] = self.alias
         for flag, key in [('--spec-draft-n-max', 'depth'), ('--ubatch-size', 'ubatch'), ('--ctx-size', 'context')]:
             argv[argv.index(flag) + 1] = str(self.profile[key])
+        if 'draft_p_min' in self.profile:
+            flag = '--spec-draft-p-min'
+            if flag in argv:
+                argv[argv.index(flag) + 1] = str(self.profile['draft_p_min'])
+            else:
+                argv.extend([flag, str(self.profile['draft_p_min'])])
         for key, value in self.sampling.items():
             flag = '--' + key
             if flag in argv:
@@ -108,13 +125,13 @@ class ScratchWorker:
                 argv[i] = str(slots) + ':/cache'
         argv.remove('--rm')
         argv[2:2] = ['--detach']
-        if 'draft_ubatch' in self.profile:
+        if 'draft_ubatch' in self.profile and self.preload is not None:
             argv[2:2] = ['--volume', str(self.preload) + ':/app/libdraft-ubatch.so:ro',
                 '--env', 'LD_PRELOAD=/app/libdraft-ubatch.so:/app/libq8-compact.so',
                 '--env', 'MARATHON_DFLASH_UBATCH=' + str(self.profile['draft_ubatch'])]
             dump(self.out / 'preload.json', dict(path=str(self.preload), sha256=hashlib.sha256(self.preload.read_bytes()).hexdigest()))
         dump(self.out / 'launch.json', argv)
-        dump(self.out / 'protocol.json', dict(profile=self.profile, gpu=self.gpu,
+        dump(self.out / 'protocol.json', dict(profile=self.profile, gpu=self.gpu, image=self.image,
             sampling=self.sampling, alias=self.alias, config_sha256=hashlib.sha256(self.original).hexdigest(),
             harness_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
             gpu_state=self.gpu_state(), privacy='New synthetic fixtures only'))
@@ -126,11 +143,14 @@ class ScratchWorker:
                 raise RuntimeError('Scratch server exited during startup; see server.log')
             try:
                 if self.http('/health', timeout=2).get('status') == 'ok':
-                    if 'draft_ubatch' in self.profile:
+                    if 'draft_ubatch' in self.profile or self.image == DEPLOYED_IMAGE:
                         logs = subprocess.check_output(['docker', 'logs', self.name], stderr=subprocess.STDOUT, text=True)
-                        marker = f"draft-ubatch: dflash microbatch {self.profile['ubatch']} -> {self.profile['draft_ubatch']}; target unchanged"
+                        marker = f"draft-ubatch: dflash microbatch {self.profile['ubatch']} -> {self.profile.get('draft_ubatch', 64)}; target unchanged"
                         if logs.count(marker) != 1:
                             raise RuntimeError('Draft microbatch override was not confirmed exactly once')
+                    inspection = json.loads(subprocess.check_output(['docker', 'inspect', self.name], text=True))[0]
+                    if inspection['Image'] != self.image or inspection['HostConfig']['DeviceRequests'][0]['DeviceIDs'] != [str(self.gpu)]:
+                        raise RuntimeError('Unexpected runtime image or GPU exposure')
                     return
             except OSError:
                 time.sleep(1)
