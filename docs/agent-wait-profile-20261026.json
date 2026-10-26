@@ -1,0 +1,2908 @@
+{
+  "study": "CPU/GPU waiting during complete synthetic Marathon tasks",
+  "date": "2026-10-26",
+  "branch": "perf/cpu-gpu-profile",
+  "base_commit": "b8a444c",
+  "outcome": "Profiling completed. No serving change or measured optimization was deployed.",
+  "scope": {
+    "projects": [
+      "TTL cache followed by LRU capacity",
+      "strict CSV order parsing followed by atomic import and exact summaries"
+    ],
+    "frontend": "Installed Marathon Codex frontend through real Marathon main router, using fresh sandboxed projects and independent graders",
+    "privacy": "Only new synthetic tasks and operational/source files; no existing private conversations or user data",
+    "cache": "Fresh isolated disk state, starter cache and slot snapshots disabled; live prefix reuse enabled",
+    "gpu": 3,
+    "serving_image": "sha256:d7934e214a6604aa22ed564e454d8be70e3e79c9c8d40b5f46151398c396921a",
+    "unchanged_serving_flags": [
+      "backend-sampling enabled",
+      "poll 100",
+      "target ubatch 256",
+      "draft ubatch 64",
+      "configured draft max 8, effective DFlash max 7",
+      "context 196000"
+    ],
+    "server_sampling_defaults": {
+      "seed": 424242,
+      "temperature": 0,
+      "top_p": 0.95,
+      "top_k": 20
+    },
+    "reasoning": "medium, tool thinking budget 2048",
+    "production_config_sha256": "899b09266ffc8aa6a59eccd77292b798afa2a896c717b50f8e267a1f4f1585bb"
+  },
+  "baseline_totals_s": {
+    "wall_s": 330.83439593399817,
+    "request_union_s": 326.7851982116699,
+    "model_prefill_s": 74.471772,
+    "model_decode_s": 249.29196,
+    "request_other_s": 3.021466211669928,
+    "outside_requests_s": 4.049197722328245,
+    "router_outside_backend_s": 0.21931051902356558
+  },
+  "baseline_percent_of_wall": {
+    "wall_s": 100.0,
+    "request_union_s": 98.77606507301131,
+    "model_prefill_s": 22.51028699411811,
+    "model_decode_s": 75.3524914772568,
+    "request_other_s": 0.9132866016364012,
+    "outside_requests_s": 1.2239349269886872,
+    "router_outside_backend_s": 0.06629012028946298
+  },
+  "baseline_backend_runnable_wait_thread_s": 0.08087148592136639,
+  "findings": [
+    "98.776% of baseline task wall time is inside model requests; time between requests is only 1.224%. Router overhead outside the backend is 0.219 seconds across 330.834 seconds.",
+    "Backend CPU scheduler waiting totals only 0.081 thread-seconds in the baseline runs; CPU contention is not the observed bottleneck.",
+    "The graph trace covers 124.535 of 150.431 request-seconds with GPU activity envelopes. 98.92% of CUDA synchronization time overlaps those GPU envelopes.",
+    "The kernel and CPU trace covers 58.576 of 74.959 request-seconds with actual GPU kernels/copies; 16.172 seconds are outside reconstructed graph envelopes and 0.211 seconds are gaps inside them. These are instrumented gaps, not a measured speedup opportunity of that size.",
+    "Quantized matrix multiply is the largest GPU kernel family: 35.638 summed kernel-seconds in the node trace.",
+    "All 86 requests across the four retained runs logged backend sampling disabled because grammar is active. The configured flag does not imply device-side sampling on these agent requests.",
+    "Common sampler code and candidate partial sorting are the two largest resolved application leaf functions during GPU-inactive periods. Grammar checking itself is a much smaller sampled contributor."
+  ],
+  "sampling_candidate_evidence": {
+    "sampler_leaf_samples": 373,
+    "candidate_sort_leaf_samples": 174,
+    "all_cpu_samples": 21499,
+    "combined_leaf_percent": 2.5443043862505235,
+    "inclusive_grammar_samples": 41
+  },
+  "recommended_next_experiment": {
+    "target": "CPU token sampling/logit preparation and candidate partial sorting",
+    "reason": "Resolved application hotspots coincide with GPU-inactive intervals and remain on the CPU for grammar-constrained agent requests. A small percent-level improvement is plausible but unmeasured.",
+    "constraints": [
+      "Preserve grammar/tool-call validation and reasoning-budget behavior",
+      "Keep current production runtime and flags as baseline",
+      "Validate correctness independently; identical generated token streams are not required",
+      "Use repeated unprofiled complete-task runs to establish any improvement"
+    ],
+    "secondary_targets": [
+      "KV-cache removal and graph/batch preparation",
+      "Quantized matrix-multiply kernels if a qualified implementation is available"
+    ]
+  },
+  "limitations": [
+    "Two synthetic projects are not representative of every Marathon workload, model, long context, concurrency level, or sampling setting.",
+    "Task trajectories and token counts vary. These runs diagnose bottlenecks; timing differences between profiler modes are not optimization gains.",
+    "Cache-task decoding was 100.96-103.04 tokens/s without Nsight and 90.01 tokens/s with CPU/node tracing. This is not a controlled overhead estimate because trajectories differ, but detailed tracing clearly cannot be treated as free.",
+    "Nsight/CUPTI modules account for about 11% of CPU leaf samples and about 21% of samples outside graph envelopes. Instrumentation contributes to measured stalls.",
+    "About 25% of CPU backtraces are marked broken. Leaf symbols and modules remain available, but inclusive attribution is incomplete.",
+    "Tool event arrival timestamps may be buffered. The aggregate outside-request envelope is more reliable than individual observed tool durations.",
+    "Graph envelopes reconstructed from kernel correlation IDs do not identify a CPU cause for every gap.",
+    "No measured production speedup is claimed. Production config, image and routing remain unchanged."
+  ],
+  "discarded_capture": {
+    "directory": "/tmp/marathon-wait-nsys-nodes",
+    "reason": "All four stages passed, but initial 55-second shutdown timeout interrupted trace conversion. Its missing CUDA trace is excluded. Harness now allows 300 seconds and preserves intermediate trace data on the mounted evidence directory."
+  },
+  "validation": {
+    "all_retained_task_grades_passed": true,
+    "analysis_unit_tests": 4,
+    "analysis_tests_command": "python -m unittest discover -s tests -p test_agent_wait_analysis.py -v",
+    "production_repositories_clean": true,
+    "gpu3_after_cleanup": "15 MiB, 0% utilization; owned container removed"
+  },
+  "reproduction": {
+    "nsight_manifest": {
+      "url": "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/nsight-systems-2025.5.2_2025.5.2.266-1_amd64.deb",
+      "sha256": "e818fefc62b1e6c3bd34eb92b4e412355afddb763b55e8d7bc3330c4e3da4d33",
+      "system_installation_changed": false
+    },
+    "commands": [
+      "python scripts/evals/agent_wait_profile.py --output /tmp/NEW-baseline",
+      "python scripts/evals/agent_wait_profile.py --output /tmp/NEW-trace --nsys /path/to/nsight-systems/2025.5.2 --graph-trace node --cpu-sampling --cases cache",
+      "/path/to/nsight-systems/2025.5.2/target-linux-x64/nsys export --type sqlite --output /tmp/NEW-trace/runtime.sqlite /tmp/NEW-trace/runtime.nsys-rep",
+      "python scripts/evals/analyze_agent_waits.py /tmp/NEW-trace --sqlite /tmp/NEW-trace/runtime.sqlite"
+    ],
+    "dependencies": "Marathon venv, pinned image and model files, local gpu-control synthetic benchmark harness, bubblewrap, Docker, NVML, free GPU 3; CPU profiling adds PERFMON to the isolated container only",
+    "analysis_sha256": "0e77be07adada9bb12a6232fd7f69acc61ccbfcd1ffe326f77236c97f838c6d4"
+  },
+  "runs": {
+    "baseline": {
+      "evidence_directory": "/tmp/marathon-wait-baseline",
+      "profile_protocol": {
+        "nsys": null,
+        "graph_trace": "graph",
+        "phases": 2,
+        "cases": [
+          "cache",
+          "orders"
+        ],
+        "scope": "Profile complete synthetic Marathon tasks without production/private state.\n\nReuses the isolated frontend/router and independent graders. Timelines contain\nonly phase/event metadata, process scheduling counters and GPU telemetry. Raw\nagent output belongs exclusively to this run's new synthetic projects.\n",
+        "production_config_sha256": "899b09266ffc8aa6a59eccd77292b798afa2a896c717b50f8e267a1f4f1585bb",
+        "harness_sha256": "497ae56c4b5f45197c7d40a3e36f3b19be2cdd79a017e3eaabff58c82b6a8c70",
+        "benchmark_harness_sha256": "49585139e9ddb0b08e98ccfc8124b2b35de5e7bee07c5ca27ad76c703eb95997",
+        "frontend_sha256": "f21f988297107a9402daa201fdb5983710f5b9a216e8efcf42fa49b08db74145",
+        "application_revision": "50fc8419699124ecdf3ac44a4f815edf6e2d08a9",
+        "cpu_sample_interval_s": 0.2,
+        "frontend_event_poll_s": 0.01,
+        "profiler_scope": "Isolated worker process tree only; no system-wide traces"
+      },
+      "runtime_protocol": {
+        "profile": {
+          "depth": 8,
+          "ubatch": 256,
+          "context": 196000,
+          "draft_ubatch": 64,
+          "draft_p_min": 0
+        },
+        "gpu": 3,
+        "image": "sha256:d7934e214a6604aa22ed564e454d8be70e3e79c9c8d40b5f46151398c396921a",
+        "sampling": {
+          "seed": 424242,
+          "temp": 0,
+          "top-p": 0.95,
+          "top-k": 20
+        },
+        "alias": "runtime-study",
+        "config_sha256": "899b09266ffc8aa6a59eccd77292b798afa2a896c717b50f8e267a1f4f1585bb",
+        "harness_sha256": "141005236c30a437f84dfc30582e2de6ac9be4a9bf4acec8fbb5362bb99521a8",
+        "gpu_state": "NVIDIA GeForce RTX 3090, 15, 24576, 250.00, 36.92, 53, 210",
+        "privacy": "New synthetic fixtures only"
+      },
+      "grammar_backend_sampling_fallback_count": 23,
+      "analysis": {
+        "phases": [
+          {
+            "case": "cache",
+            "stage": 0,
+            "wall_s": 32.02318686199578,
+            "start": {
+              "epoch_ns": 1793039194878181221,
+              "monotonic_ns": 54649643118632,
+              "raw_ns": 54649390719677
+            },
+            "end": {
+              "epoch_ns": 1793039226901828142,
+              "monotonic_ns": 54681666765163,
+              "raw_ns": 54681414503079
+            },
+            "grade": {
+              "checks": 5,
+              "passed_checks": 5,
+              "failures": []
+            },
+            "requests": 6,
+            "timed_requests": 6,
+            "request_union_s": 31.49928879737854,
+            "model_prefill_s": 12.743599,
+            "model_decode_s": 18.449088,
+            "request_other_s": 0.30660179737854065,
+            "router_outside_backend_s": 0.0256824390089605,
+            "tool_union_s": 0.00034308433532714844,
+            "tool_only_s": 0.00034308433532714844,
+            "outside_requests_s": 0.5238980646172422,
+            "unattributed_s": 0.523554980281915,
+            "unpaired_tool_events": 0,
+            "frontend_events": 16,
+            "generated_tokens": 1947,
+            "decoded_tokens": 1941,
+            "prompt_tokens": 10682,
+            "cache_tokens": 47483,
+            "max_context": 10832,
+            "cpu": {
+              "backend": {
+                "thread_cpu_s": 31.74584751109947,
+                "runnable_wait_s": 0.003729841360171516
+              },
+              "router": {
+                "thread_cpu_s": 0.31412874236901683,
+                "runnable_wait_s": 0.00039963999999999993
+              },
+              "frontend": {
+                "thread_cpu_s": 0.17309197999999992,
+                "runnable_wait_s": 0.0036184730000000005
+              }
+            },
+            "mean_sampled_gpu_util_percent": 85.09027777777777,
+            "request_intervals_epoch_s": [
+              [
+                1793039195.0996306,
+                1793039205.0977106
+              ],
+              [
+                1793039205.1816099,
+                1793039213.0580072
+              ],
+              [
+                1793039213.0730064,
+                1793039221.7350035
+              ],
+              [
+                1793039221.7490895,
+                1793039223.2570932
+              ],
+              [
+                1793039223.303714,
+                1793039223.9101727
+              ],
+              [
+                1793039224.0036936,
+                1793039226.8520455
+              ]
+            ],
+            "tool_intervals_epoch_s": [
+              [
+                1793039205.1751573,
+                1793039205.1752636
+              ],
+              [
+                1793039213.0712745,
+                1793039213.0713675
+              ],
+              [
+                1793039221.7478135,
+                1793039221.7478626
+              ],
+              [
+                1793039223.302116,
+                1793039223.302159
+              ],
+              [
+                1793039223.9978218,
+                1793039223.9978733
+              ]
+            ]
+          },
+          {
+            "case": "cache",
+            "stage": 1,
+            "wall_s": 31.193505037997966,
+            "start": {
+              "epoch_ns": 1793039226969645999,
+              "monotonic_ns": 54681734583010,
+              "raw_ns": 54681482321336
+            },
+            "end": {
+              "epoch_ns": 1793039258163764995,
+              "monotonic_ns": 54712928702496,
+              "raw_ns": 54712676574384
+            },
+            "grade": {
+              "checks": 9,
+              "passed_checks": 9,
+              "failures": []
+            },
+            "requests": 5,
+            "timed_requests": 5,
+            "request_union_s": 30.821409225463867,
+            "model_prefill_s": 4.492978,
+            "model_decode_s": 26.001806000000002,
+            "request_other_s": 0.3266252254638644,
+            "router_outside_backend_s": 0.021747731996583752,
+            "tool_union_s": 0.00016880035400390625,
+            "tool_only_s": 0.00010752677917480469,
+            "outside_requests_s": 0.3720958125340985,
+            "unattributed_s": 0.3719882857549237,
+            "unpaired_tool_events": 0,
+            "frontend_events": 14,
+            "generated_tokens": 2644,
+            "decoded_tokens": 2639,
+            "prompt_tokens": 3186,
+            "cache_tokens": 61047,
+            "max_context": 14205,
+            "cpu": {
+              "backend": {
+                "thread_cpu_s": 31.16775486044427,
+                "runnable_wait_s": 0.0361262231377859
+              },
+              "router": {
+                "thread_cpu_s": 0.3727100718114398,
+                "runnable_wait_s": 0.005907433
+              },
+              "frontend": {
+                "thread_cpu_s": 0.2037544290000002,
+                "runnable_wait_s": 0.013183536999999995
+              }
+            },
+            "mean_sampled_gpu_util_percent": 86.62142857142857,
+            "request_intervals_epoch_s": [
+              [
+                1793039227.1191432,
+                1793039239.052298
+              ],
+              [
+                1793039239.0692601,
+                1793039242.7726364
+              ],
+              [
+                1793039242.7849,
+                1793039251.9114118
+              ],
+              [
+                1793039251.9330256,
+                1793039254.183741
+              ],
+              [
+                1793039254.2906954,
+                1793039258.0983462
+              ]
+            ],
+            "tool_intervals_epoch_s": [
+              [
+                1793039239.0686934,
+                1793039239.0687256
+              ],
+              [
+                1793039242.783717,
+                1793039242.7837737
+              ],
+              [
+                1793039251.9237216,
+                1793039251.9237401
+              ],
+              [
+                1793039254.2908196,
+                1793039254.290881
+              ]
+            ]
+          },
+          {
+            "case": "orders",
+            "stage": 0,
+            "wall_s": 62.10010037100437,
+            "start": {
+              "epoch_ns": 1793039258328593606,
+              "monotonic_ns": 54713093531467,
+              "raw_ns": 54712841404478
+            },
+            "end": {
+              "epoch_ns": 1793039320429300125,
+              "monotonic_ns": 54775194237716,
+              "raw_ns": 54774942374835
+            },
+            "grade": {
+              "checks": 6,
+              "passed_checks": 6,
+              "failures": []
+            },
+            "requests": 8,
+            "timed_requests": 8,
+            "request_union_s": 61.45230269432068,
+            "model_prefill_s": 14.816353999999999,
+            "model_decode_s": 46.19190999999999,
+            "request_other_s": 0.4440386943206889,
+            "router_outside_backend_s": 0.033303289994364604,
+            "tool_union_s": 0.010345220565795898,
+            "tool_only_s": 0.010345220565795898,
+            "outside_requests_s": 0.6477976766836946,
+            "unattributed_s": 0.6374524561178987,
+            "unpaired_tool_events": 0,
+            "frontend_events": 21,
+            "generated_tokens": 4245,
+            "decoded_tokens": 4237,
+            "prompt_tokens": 12852,
+            "cache_tokens": 78127,
+            "max_context": 13145,
+            "cpu": {
+              "backend": {
+                "thread_cpu_s": 62.1273814034747,
+                "runnable_wait_s": 0.013777898999999991
+              },
+              "router": {
+                "thread_cpu_s": 0.6697240499999999,
+                "runnable_wait_s": 0.0006067000000000001
+              },
+              "frontend": {
+                "thread_cpu_s": 0.32891473399999993,
+                "runnable_wait_s": 0.003764183
+              }
+            },
+            "mean_sampled_gpu_util_percent": 88.725,
+            "request_intervals_epoch_s": [
+              [
+                1793039258.553236,
+                1793039268.150876
+              ],
+              [
+                1793039268.2200692,
+                1793039292.4020095
+              ],
+              [
+                1793039292.4194822,
+                1793039307.1917205
+              ],
+              [
+                1793039307.2068863,
+                1793039309.8884842
+              ],
+              [
+                1793039309.9360156,
+                1793039311.0415714
+              ],
+              [
+                1793039311.138528,
+                1793039314.6851764
+              ],
+              [
+                1793039314.7005494,
+                1793039316.1594148
+              ],
+              [
+                1793039316.2561715,
+                1793039320.3639882
+              ]
+            ],
+            "tool_intervals_epoch_s": [
+              [
+                1793039268.2111819,
+                1793039268.2112243
+              ],
+              [
+                1793039292.4154792,
+                1793039292.4155161
+              ],
+              [
+                1793039307.2030287,
+                1793039307.2030451
+              ],
+              [
+                1793039309.9277058,
+                1793039309.9277542
+              ],
+              [
+                1793039311.1272376,
+                1793039311.1373708
+              ],
+              [
+                1793039314.6971684,
+                1793039314.6971872
+              ],
+              [
+                1793039316.2495065,
+                1793039316.2495553
+              ]
+            ]
+          },
+          {
+            "case": "orders",
+            "stage": 1,
+            "wall_s": 36.727602152001054,
+            "start": {
+              "epoch_ns": 1793039320499340486,
+              "monotonic_ns": 54775264278167,
+              "raw_ns": 54775012415333
+            },
+            "end": {
+              "epoch_ns": 1793039357227495726,
+              "monotonic_ns": 54811992433717,
+              "raw_ns": 54811740726818
+            },
+            "grade": {
+              "checks": 9,
+              "passed_checks": 9,
+              "failures": []
+            },
+            "requests": 4,
+            "timed_requests": 4,
+            "request_union_s": 36.36807942390442,
+            "model_prefill_s": 3.787419,
+            "model_decode_s": 32.301752,
+            "request_other_s": 0.2789084239044186,
+            "router_outside_backend_s": 0.017564035995746963,
+            "tool_union_s": 0.00026416778564453125,
+            "tool_only_s": 0.00026416778564453125,
+            "outside_requests_s": 0.35952272809663555,
+            "unattributed_s": 0.359258560310991,
+            "unpaired_tool_events": 0,
+            "frontend_events": 11,
+            "generated_tokens": 2998,
+            "decoded_tokens": 2994,
+            "prompt_tokens": 2798,
+            "cache_tokens": 58438,
+            "max_context": 16443,
+            "cpu": {
+              "backend": {
+                "thread_cpu_s": 36.823544487059266,
+                "runnable_wait_s": 0.004313343000000001
+              },
+              "router": {
+                "thread_cpu_s": 0.41259902899999995,
+                "runnable_wait_s": 0.00025504
+              },
+              "frontend": {
+                "thread_cpu_s": 0.233507731,
+                "runnable_wait_s": 0.006560902000000001
+              }
+            },
+            "mean_sampled_gpu_util_percent": 83.86746987951807,
+            "request_intervals_epoch_s": [
+              [
+                1793039320.6511745,
+                1793039335.7240129
+              ],
+              [
+                1793039335.7409403,
+                1793039349.4197254
+              ],
+              [
+                1793039349.4352603,
+                1793039352.860654
+              ],
+              [
+                1793039352.9728177,
+                1793039357.1638799
+              ]
+            ],
+            "tool_intervals_epoch_s": [
+              [
+                1793039335.7321916,
+                1793039335.7322164
+              ],
+              [
+                1793039349.4318635,
+                1793039349.4319954
+              ],
+              [
+                1793039352.969137,
+                1793039352.9692445
+              ]
+            ]
+          }
+        ],
+        "totals": {
+          "wall_s": 162.04439442299918,
+          "requests": 23,
+          "timed_requests": 23,
+          "request_union_s": 160.1410801410675,
+          "model_prefill_s": 35.84035,
+          "model_decode_s": 122.94455599999999,
+          "request_other_s": 1.3561741410675126,
+          "router_outside_backend_s": 0.09829749699565582,
+          "tool_union_s": 0.011121273040771484,
+          "tool_only_s": 0.011059999465942383,
+          "outside_requests_s": 1.9033142819316708,
+          "unattributed_s": 1.8922542824657285,
+          "generated_tokens": 11834,
+          "decoded_tokens": 11811,
+          "prompt_tokens": 29518,
+          "decode_tokens_per_second": 96.06769412384556,
+          "all_grades_passed": true
+        },
+        "limitations": [
+          "Only new synthetic projects, their isolated router and their worker are measured.",
+          "NVML utilization is coarse telemetry, not a measure of microsecond GPU idle gaps.",
+          "CPU times sum over threads and can exceed wall time; scheduling counters are sampled every 200 ms.",
+          "Frontend tool boundaries are arrival observations with 10 ms polling; frontend buffering can collapse durations. Use outside_requests_s as the aggregate envelope, not tool_union_s as precise tool execution time.",
+          "Unattributed time includes frontend setup, transport, tool events without paired start/end, and teardown.",
+          "CUDA synchronization time can overlap GPU execution and must not be interpreted directly as avoidable delay."
+        ]
+      }
+    },
+    "baseline-repeat": {
+      "evidence_directory": "/tmp/marathon-wait-baseline-repeat",
+      "profile_protocol": {
+        "nsys": null,
+        "graph_trace": "graph",
+        "phases": 2,
+        "cases": [
+          "cache",
+          "orders"
+        ],
+        "scope": "Profile complete synthetic Marathon tasks without production/private state.\n\nReuses the isolated frontend/router and independent graders. Timelines contain\nonly phase/event metadata, process scheduling counters and GPU telemetry. Raw\nagent output belongs exclusively to this run's new synthetic projects.\n",
+        "production_config_sha256": "899b09266ffc8aa6a59eccd77292b798afa2a896c717b50f8e267a1f4f1585bb",
+        "harness_sha256": "c28bb20e386dee6e0e000294e4a96f8576743124a34fb96256ab49450cf7a030",
+        "benchmark_harness_sha256": "49585139e9ddb0b08e98ccfc8124b2b35de5e7bee07c5ca27ad76c703eb95997",
+        "base_harness_sha256": "a37d1a7534777060c3beac636f403c5926596a5123b1755b19c727770230f4f3",
+        "frontend_sha256": "f21f988297107a9402daa201fdb5983710f5b9a216e8efcf42fa49b08db74145",
+        "application_revision": "50fc8419699124ecdf3ac44a4f815edf6e2d08a9",
+        "cpu_sample_interval_s": 0.2,
+        "frontend_event_poll_s": 0.01,
+        "profiler_scope": "Isolated worker process tree only; no system-wide traces"
+      },
+      "runtime_protocol": {
+        "profile": {
+          "depth": 8,
+          "ubatch": 256,
+          "context": 196000,
+          "draft_ubatch": 64,
+          "draft_p_min": 0
+        },
+        "gpu": 3,
+        "image": "sha256:d7934e214a6604aa22ed564e454d8be70e3e79c9c8d40b5f46151398c396921a",
+        "sampling": {
+          "seed": 424242,
+          "temp": 0,
+          "top-p": 0.95,
+          "top-k": 20
+        },
+        "alias": "runtime-study",
+        "config_sha256": "899b09266ffc8aa6a59eccd77292b798afa2a896c717b50f8e267a1f4f1585bb",
+        "harness_sha256": "141005236c30a437f84dfc30582e2de6ac9be4a9bf4acec8fbb5362bb99521a8",
+        "gpu_state": "NVIDIA GeForce RTX 3090, 15, 24576, 250.00, 32.72, 51, 210",
+        "privacy": "New synthetic fixtures only"
+      },
+      "grammar_backend_sampling_fallback_count": 27,
+      "analysis": {
+        "phases": [
+          {
+            "case": "cache",
+            "stage": 0,
+            "wall_s": 27.722848884994164,
+            "start": {
+              "epoch_ns": 1793040075684260820,
+              "monotonic_ns": 55530449198691,
+              "raw_ns": 55530199157030
+            },
+            "end": {
+              "epoch_ns": 1793040103407860566,
+              "monotonic_ns": 55558172798017,
+              "raw_ns": 55557922732808
+            },
+            "grade": {
+              "checks": 5,
+              "passed_checks": 5,
+              "failures": []
+            },
+            "requests": 5,
+            "timed_requests": 5,
+            "request_union_s": 27.230127573013306,
+            "model_prefill_s": 11.530661,
+            "model_decode_s": 15.462318999999999,
+            "request_other_s": 0.23714757301330636,
+            "router_outside_backend_s": 0.01846502000989858,
+            "tool_union_s": 0.010328292846679688,
+            "tool_only_s": 0.010328292846679688,
+            "outside_requests_s": 0.49272131198085845,
+            "unattributed_s": 0.48239301913417876,
+            "unpaired_tool_events": 0,
+            "frontend_events": 14,
+            "generated_tokens": 1510,
+            "decoded_tokens": 1505,
+            "prompt_tokens": 10086,
+            "cache_tokens": 36019,
+            "max_context": 10260,
+            "cpu": {
+              "backend": {
+                "thread_cpu_s": 27.39654903104323,
+                "runnable_wait_s": 0.005943714000000002
+              },
+              "router": {
+                "thread_cpu_s": 0.2421548546844728,
+                "runnable_wait_s": 0.0031445626467721055
+              },
+              "frontend": {
+                "thread_cpu_s": 0.14940510199999996,
+                "runnable_wait_s": 0.0034641920000000005
+              }
+            },
+            "mean_sampled_gpu_util_percent": 84.704,
+            "request_intervals_epoch_s": [
+              [
+                1793040075.9063213,
+                1793040085.5502667
+              ],
+              [
+                1793040085.618466,
+                1793040089.4806035
+              ],
+              [
+                1793040089.4988241,
+                1793040097.7464805
+              ],
+              [
+                1793040097.7629395,
+                1793040100.2359874
+              ],
+              [
+                1793040100.3325827,
+                1793040103.335923
+              ]
+            ],
+            "tool_intervals_epoch_s": [
+              [
+                1793040085.6156816,
+                1793040085.615735
+              ],
+              [
+                1793040089.4906826,
+                1793040089.4907162
+              ],
+              [
+                1793040097.7591414,
+                1793040097.759161
+              ],
+              [
+                1793040100.3211906,
+                1793040100.3314123
+              ]
+            ]
+          },
+          {
+            "case": "cache",
+            "stage": 1,
+            "wall_s": 43.45808971200313,
+            "start": {
+              "epoch_ns": 1793040103475700543,
+              "monotonic_ns": 55558240637894,
+              "raw_ns": 55557990572775
+            },
+            "end": {
+              "epoch_ns": 1793040146934495716,
+              "monotonic_ns": 55601699433707,
+              "raw_ns": 55601449344093
+            },
+            "grade": {
+              "checks": 9,
+              "passed_checks": 9,
+              "failures": []
+            },
+            "requests": 8,
+            "timed_requests": 8,
+            "request_union_s": 42.95474076271057,
+            "model_prefill_s": 7.729919,
+            "model_decode_s": 34.687867,
+            "request_other_s": 0.5369547627105717,
+            "router_outside_backend_s": 0.03821857702132547,
+            "tool_union_s": 0.010511636734008789,
+            "tool_only_s": 0.010511636734008789,
+            "outside_requests_s": 0.5033489492925582,
+            "unattributed_s": 0.49283731255854946,
+            "unpaired_tool_events": 0,
+            "frontend_events": 19,
+            "generated_tokens": 3566,
+            "decoded_tokens": 3558,
+            "prompt_tokens": 6025,
+            "cache_tokens": 105975,
+            "max_context": 16617,
+            "cpu": {
+              "backend": {
+                "thread_cpu_s": 43.383791674947425,
+                "runnable_wait_s": 0.0062763379999999985
+              },
+              "router": {
+                "thread_cpu_s": 0.5175050860855774,
+                "runnable_wait_s": 0.00017428
+              },
+              "frontend": {
+                "thread_cpu_s": 0.26119136699999995,
+                "runnable_wait_s": 0.0025527510000000002
+              }
+            },
+            "mean_sampled_gpu_util_percent": 85.5561224489796,
+            "request_intervals_epoch_s": [
+              [
+                1793040103.622889,
+                1793040117.9759026
+              ],
+              [
+                1793040117.9904644,
+                1793040120.5674171
+              ],
+              [
+                1793040120.6287143,
+                1793040125.366034
+              ],
+              [
+                1793040125.380483,
+                1793040134.850372
+              ],
+              [
+                1793040134.8672845,
+                1793040137.909008
+              ],
+              [
+                1793040138.006901,
+                1793040142.0202074
+              ],
+              [
+                1793040142.036893,
+                1793040143.642814
+              ],
+              [
+                1793040143.7403271,
+                1793040146.896942
+              ]
+            ],
+            "tool_intervals_epoch_s": [
+              [
+                1793040120.625941,
+                1793040120.6260002
+              ],
+              [
+                1793040125.3764393,
+                1793040125.3764915
+              ],
+              [
+                1793040134.8610818,
+                1793040134.861103
+              ],
+              [
+                1793040137.995158,
+                1793040138.005366
+              ],
+              [
+                1793040142.0271516,
+                1793040142.0271688
+              ],
+              [
+                1793040143.7365966,
+                1793040143.7367504
+              ]
+            ]
+          },
+          {
+            "case": "orders",
+            "stage": 0,
+            "wall_s": 64.03179112300131,
+            "start": {
+              "epoch_ns": 1793040147115226724,
+              "monotonic_ns": 55601880164165,
+              "raw_ns": 55601630074648
+            },
+            "end": {
+              "epoch_ns": 1793040211147529758,
+              "monotonic_ns": 55665912467689,
+              "raw_ns": 55665662366241
+            },
+            "grade": {
+              "checks": 6,
+              "passed_checks": 6,
+              "failures": []
+            },
+            "requests": 9,
+            "timed_requests": 9,
+            "request_union_s": 63.28034257888794,
+            "model_prefill_s": 15.035527,
+            "model_decode_s": 47.729258,
+            "request_other_s": 0.5155575788879361,
+            "router_outside_backend_s": 0.03807330000563525,
+            "tool_union_s": 0.010818719863891602,
+            "tool_only_s": 0.010818719863891602,
+            "outside_requests_s": 0.7514485441133729,
+            "unattributed_s": 0.7406298242494813,
+            "unpaired_tool_events": 0,
+            "frontend_events": 23,
+            "generated_tokens": 4479,
+            "decoded_tokens": 4470,
+            "prompt_tokens": 13135,
+            "cache_tokens": 91640,
+            "max_context": 13630,
+            "cpu": {
+              "backend": {
+                "thread_cpu_s": 63.96013022736901,
+                "runnable_wait_s": 0.008668914423408983
+              },
+              "router": {
+                "thread_cpu_s": 0.7023848661545757,
+                "runnable_wait_s": 0.0006192220000000001
+              },
+              "frontend": {
+                "thread_cpu_s": 0.3828808680000001,
+                "runnable_wait_s": 0.0059295649999999995
+              }
+            },
+            "mean_sampled_gpu_util_percent": 86.17931034482758,
+            "request_intervals_epoch_s": [
+              [
+                1793040147.342323,
+                1793040156.82991
+              ],
+              [
+                1793040156.8969064,
+                1793040178.222083
+              ],
+              [
+                1793040178.2387364,
+                1793040194.1873014
+              ],
+              [
+                1793040194.202835,
+                1793040196.9954343
+              ],
+              [
+                1793040197.0464942,
+                1793040198.1251218
+              ],
+              [
+                1793040198.2455916,
+                1793040201.0801108
+              ],
+              [
+                1793040201.1773195,
+                1793040205.2244234
+              ],
+              [
+                1793040205.2391555,
+                1793040207.3700352
+              ],
+              [
+                1793040207.4667697,
+                1793040211.102054
+              ]
+            ],
+            "tool_intervals_epoch_s": [
+              [
+                1793040156.8936765,
+                1793040156.893927
+              ],
+              [
+                1793040178.2332764,
+                1793040178.233295
+              ],
+              [
+                1793040194.1964033,
+                1793040194.196421
+              ],
+              [
+                1793040197.038436,
+                1793040197.0385182
+              ],
+              [
+                1793040198.2342052,
+                1793040198.2444718
+              ],
+              [
+                1793040201.1753845,
+                1793040201.1754477
+              ],
+              [
+                1793040205.2356992,
+                1793040205.2357268
+              ],
+              [
+                1793040207.4592848,
+                1793040207.459377
+              ]
+            ]
+          },
+          {
+            "case": "orders",
+            "stage": 1,
+            "wall_s": 33.577271791000385,
+            "start": {
+              "epoch_ns": 1793040211216201194,
+              "monotonic_ns": 55665981138835,
+              "raw_ns": 55665731037438
+            },
+            "end": {
+              "epoch_ns": 1793040244794117335,
+              "monotonic_ns": 55699559055186,
+              "raw_ns": 55699308958355
+            },
+            "grade": {
+              "checks": 9,
+              "passed_checks": 9,
+              "failures": []
+            },
+            "requests": 5,
+            "timed_requests": 5,
+            "request_union_s": 33.1789071559906,
+            "model_prefill_s": 4.3353150000000005,
+            "model_decode_s": 28.467959999999998,
+            "request_other_s": 0.3756321559906013,
+            "router_outside_backend_s": 0.026256124991050456,
+            "tool_union_s": 0.00022792816162109375,
+            "tool_only_s": 0.00022792816162109375,
+            "outside_requests_s": 0.39836463500978425,
+            "unattributed_s": 0.39813670684816316,
+            "unpaired_tool_events": 0,
+            "frontend_events": 14,
+            "generated_tokens": 2757,
+            "decoded_tokens": 2752,
+            "prompt_tokens": 3233,
+            "cache_tokens": 76503,
+            "max_context": 17369,
+            "cpu": {
+              "backend": {
+                "thread_cpu_s": 33.556959127945184,
+                "runnable_wait_s": 0.0020352130000000006
+              },
+              "router": {
+                "thread_cpu_s": 0.39219848440849125,
+                "runnable_wait_s": 0.0027934619999999996
+              },
+              "frontend": {
+                "thread_cpu_s": 0.22175053399999983,
+                "runnable_wait_s": 0.002664431
+              }
+            },
+            "mean_sampled_gpu_util_percent": 89.03289473684211,
+            "request_intervals_epoch_s": [
+              [
+                1793040211.3657315,
+                1793040223.2726505
+              ],
+              [
+                1793040223.288872,
+                1793040225.8874228
+              ],
+              [
+                1793040225.9483058,
+                1793040237.7607605
+              ],
+              [
+                1793040237.776077,
+                1793040241.0927193
+              ],
+              [
+                1793040241.192001,
+                1793040244.7363415
+              ]
+            ],
+            "tool_intervals_epoch_s": [
+              [
+                1793040223.2872598,
+                1793040223.2873144
+              ],
+              [
+                1793040225.9465334,
+                1793040225.9466126
+              ],
+              [
+                1793040237.7689457,
+                1793040237.7689836
+              ],
+              [
+                1793040241.19106,
+                1793040241.1911163
+              ]
+            ]
+          }
+        ],
+        "totals": {
+          "wall_s": 168.790001510999,
+          "requests": 27,
+          "timed_requests": 27,
+          "request_union_s": 166.64411807060242,
+          "model_prefill_s": 38.631422,
+          "model_decode_s": 126.347404,
+          "request_other_s": 1.6652920706024155,
+          "router_outside_backend_s": 0.12101302202790976,
+          "tool_union_s": 0.03188657760620117,
+          "tool_only_s": 0.03188657760620117,
+          "outside_requests_s": 2.145883440396574,
+          "unattributed_s": 2.1139968627903727,
+          "generated_tokens": 12312,
+          "decoded_tokens": 12285,
+          "prompt_tokens": 32479,
+          "decode_tokens_per_second": 97.23191463435212,
+          "all_grades_passed": true
+        },
+        "limitations": [
+          "Only new synthetic projects, their isolated router and their worker are measured.",
+          "NVML utilization is coarse telemetry, not a measure of microsecond GPU idle gaps.",
+          "CPU times sum over threads and can exceed wall time; scheduling counters are sampled every 200 ms.",
+          "Frontend tool boundaries are arrival observations with 10 ms polling; frontend buffering can collapse durations. Use outside_requests_s as the aggregate envelope, not tool_union_s as precise tool execution time.",
+          "Unattributed time includes frontend setup, transport, tool events without paired start/end, and teardown.",
+          "CUDA synchronization time can overlap GPU execution and must not be interpreted directly as avoidable delay."
+        ]
+      }
+    },
+    "nsys-tasks": {
+      "evidence_directory": "/tmp/marathon-wait-nsys-tasks",
+      "profile_protocol": {
+        "nsys": "/tmp/marathon-profiling-tools/extracted/opt/nvidia/nsight-systems/2025.5.2",
+        "graph_trace": "graph",
+        "phases": 2,
+        "cases": [
+          "cache",
+          "orders"
+        ],
+        "scope": "Profile complete synthetic Marathon tasks without production/private state.\n\nReuses the isolated frontend/router and independent graders. Timelines contain\nonly phase/event metadata, process scheduling counters and GPU telemetry. Raw\nagent output belongs exclusively to this run's new synthetic projects.\n",
+        "production_config_sha256": "899b09266ffc8aa6a59eccd77292b798afa2a896c717b50f8e267a1f4f1585bb",
+        "harness_sha256": "6ed04c3a71558f064c9c4d940df2b072d329ada0581de1a0ed410bff32739f32",
+        "benchmark_harness_sha256": "49585139e9ddb0b08e98ccfc8124b2b35de5e7bee07c5ca27ad76c703eb95997",
+        "frontend_sha256": "f21f988297107a9402daa201fdb5983710f5b9a216e8efcf42fa49b08db74145",
+        "application_revision": "50fc8419699124ecdf3ac44a4f815edf6e2d08a9",
+        "cpu_sample_interval_s": 0.2,
+        "frontend_event_poll_s": 0.01,
+        "profiler_scope": "Isolated worker process tree only; no system-wide traces"
+      },
+      "runtime_protocol": {
+        "profile": {
+          "depth": 8,
+          "ubatch": 256,
+          "context": 196000,
+          "draft_ubatch": 64,
+          "draft_p_min": 0
+        },
+        "gpu": 3,
+        "image": "sha256:d7934e214a6604aa22ed564e454d8be70e3e79c9c8d40b5f46151398c396921a",
+        "sampling": {
+          "seed": 424242,
+          "temp": 0,
+          "top-p": 0.95,
+          "top-k": 20
+        },
+        "alias": "runtime-study",
+        "config_sha256": "e8297b592866b3df72c86f3561e98c3df2f259a011937de60895393b8669e244",
+        "harness_sha256": "141005236c30a437f84dfc30582e2de6ac9be4a9bf4acec8fbb5362bb99521a8",
+        "gpu_state": "NVIDIA GeForce RTX 3090, 15, 24576, 250.00, 36.46, 54, 210",
+        "privacy": "New synthetic fixtures only"
+      },
+      "grammar_backend_sampling_fallback_count": 22,
+      "analysis": {
+        "phases": [
+          {
+            "case": "cache",
+            "stage": 0,
+            "wall_s": 30.077556462005305,
+            "start": {
+              "epoch_ns": 1793039632831213638,
+              "monotonic_ns": 55087596150969,
+              "raw_ns": 55087345602215
+            },
+            "end": {
+              "epoch_ns": 1793039662909497128,
+              "monotonic_ns": 55117674435059,
+              "raw_ns": 55117424012001
+            },
+            "grade": {
+              "checks": 5,
+              "passed_checks": 5,
+              "failures": []
+            },
+            "requests": 6,
+            "timed_requests": 6,
+            "request_union_s": 29.557726621627808,
+            "model_prefill_s": 12.319315999999999,
+            "model_decode_s": 16.940634999999997,
+            "request_other_s": 0.29777562162781024,
+            "router_outside_backend_s": 0.02660518800257705,
+            "tool_union_s": 0.0003619194030761719,
+            "tool_only_s": 0.0003619194030761719,
+            "outside_requests_s": 0.519829840377497,
+            "unattributed_s": 0.5194679209744208,
+            "unpaired_tool_events": 0,
+            "frontend_events": 16,
+            "generated_tokens": 1599,
+            "decoded_tokens": 1593,
+            "prompt_tokens": 10194,
+            "cache_tokens": 46205,
+            "max_context": 10440,
+            "cpu": {
+              "backend": {
+                "thread_cpu_s": 30.912173602860125,
+                "runnable_wait_s": 0.005478464
+              },
+              "router": {
+                "thread_cpu_s": 0.27953276890931167,
+                "runnable_wait_s": 0.000160861
+              },
+              "frontend": {
+                "thread_cpu_s": 0.17789617600000002,
+                "runnable_wait_s": 0.001730953
+              }
+            },
+            "mean_sampled_gpu_util_percent": 72.50746268656717,
+            "request_intervals_epoch_s": [
+              [
+                1793039633.0646248,
+                1793039643.207964
+              ],
+              [
+                1793039643.2764688,
+                1793039647.1489122
+              ],
+              [
+                1793039647.1651177,
+                1793039655.8278422
+              ],
+              [
+                1793039655.8438027,
+                1793039658.5594451
+              ],
+              [
+                1793039658.6065588,
+                1793039659.4262574
+              ],
+              [
+                1793039659.5214722,
+                1793039662.8653507
+              ]
+            ],
+            "tool_intervals_epoch_s": [
+              [
+                1793039643.2714288,
+                1793039643.2716162
+              ],
+              [
+                1793039647.156491,
+                1793039647.1565251
+              ],
+              [
+                1793039655.8353703,
+                1793039655.835404
+              ],
+              [
+                1793039658.604981,
+                1793039658.6050365
+              ],
+              [
+                1793039659.5129466,
+                1793039659.5129979
+              ]
+            ]
+          },
+          {
+            "case": "cache",
+            "stage": 1,
+            "wall_s": 40.80013598500227,
+            "start": {
+              "epoch_ns": 1793039662976630005,
+              "monotonic_ns": 55117741567206,
+              "raw_ns": 55117491144108
+            },
+            "end": {
+              "epoch_ns": 1793039703777365757,
+              "monotonic_ns": 55158542303448,
+              "raw_ns": 55158292050568
+            },
+            "grade": {
+              "checks": 9,
+              "passed_checks": 9,
+              "failures": []
+            },
+            "requests": 6,
+            "timed_requests": 6,
+            "request_union_s": 40.37314414978027,
+            "model_prefill_s": 5.430041,
+            "model_decode_s": 34.548472000000004,
+            "request_other_s": 0.3946311497802668,
+            "router_outside_backend_s": 0.030059976001211908,
+            "tool_union_s": 0.010631561279296875,
+            "tool_only_s": 0.009529352188110352,
+            "outside_requests_s": 0.42699183522199746,
+            "unattributed_s": 0.4174624830338871,
+            "unpaired_tool_events": 0,
+            "frontend_events": 14,
+            "generated_tokens": 3283,
+            "decoded_tokens": 3277,
+            "prompt_tokens": 4143,
+            "cache_tokens": 73848,
+            "max_context": 14850,
+            "cpu": {
+              "backend": {
+                "thread_cpu_s": 43.575721817857534,
+                "runnable_wait_s": 0.3683069859999999
+              },
+              "router": {
+                "thread_cpu_s": 0.5723308593030849,
+                "runnable_wait_s": 0.183216302
+              },
+              "frontend": {
+                "thread_cpu_s": 0.28666602999999996,
+                "runnable_wait_s": 0.035889247000000006
+              }
+            },
+            "mean_sampled_gpu_util_percent": 80.27428571428571,
+            "request_intervals_epoch_s": [
+              [
+                1793039663.1285894,
+                1793039678.8843987
+              ],
+              [
+                1793039678.901243,
+                1793039681.516234
+              ],
+              [
+                1793039681.5775652,
+                1793039686.2740145
+              ],
+              [
+                1793039686.2873845,
+                1793039696.5643663
+              ],
+              [
+                1793039696.5810237,
+                1793039699.8893063
+              ],
+              [
+                1793039699.9869792,
+                1793039703.7076094
+              ]
+            ],
+            "tool_intervals_epoch_s": [
+              [
+                1793039681.5735633,
+                1793039681.5738287
+              ],
+              [
+                1793039686.2782657,
+                1793039686.2884867
+              ],
+              [
+                1793039696.5793467,
+                1793039696.5794022
+              ],
+              [
+                1793039699.9807773,
+                1793039699.980867
+              ]
+            ]
+          },
+          {
+            "case": "orders",
+            "stage": 0,
+            "wall_s": 52.56259288000001,
+            "start": {
+              "epoch_ns": 1793039703937752020,
+              "monotonic_ns": 55158702689791,
+              "raw_ns": 55158452437749
+            },
+            "end": {
+              "epoch_ns": 1793039756501113567,
+              "monotonic_ns": 55211266051108,
+              "raw_ns": 55211016017192
+            },
+            "grade": {
+              "checks": 6,
+              "passed_checks": 6,
+              "failures": []
+            },
+            "requests": 6,
+            "timed_requests": 6,
+            "request_union_s": 52.018229246139526,
+            "model_prefill_s": 14.026764000000002,
+            "model_decode_s": 37.680930000000004,
+            "request_other_s": 0.31053524613952277,
+            "router_outside_backend_s": 0.027357812999980524,
+            "tool_union_s": 0.0002899169921875,
+            "tool_only_s": 0.0002899169921875,
+            "outside_requests_s": 0.5443636338604847,
+            "unattributed_s": 0.5440737168682972,
+            "unpaired_tool_events": 0,
+            "frontend_events": 16,
+            "generated_tokens": 3647,
+            "decoded_tokens": 3641,
+            "prompt_tokens": 11957,
+            "cache_tokens": 51446,
+            "max_context": 12181,
+            "cpu": {
+              "backend": {
+                "thread_cpu_s": 54.71085170486399,
+                "runnable_wait_s": 0.009147231000000007
+              },
+              "router": {
+                "thread_cpu_s": 0.549211674,
+                "runnable_wait_s": 0.0006856500000000001
+              },
+              "frontend": {
+                "thread_cpu_s": 0.24931163800000017,
+                "runnable_wait_s": 0.0034616990000000012
+              }
+            },
+            "mean_sampled_gpu_util_percent": 80.64529914529915,
+            "request_intervals_epoch_s": [
+              [
+                1793039704.174576,
+                1793039714.1519258
+              ],
+              [
+                1793039714.2171957,
+                1793039733.9804113
+              ],
+              [
+                1793039733.9951077,
+                1793039748.6982002
+              ],
+              [
+                1793039748.7131774,
+                1793039751.4669077
+              ],
+              [
+                1793039751.515803,
+                1793039752.5507743
+              ],
+              [
+                1793039752.644987,
+                1793039756.430857
+              ]
+            ],
+            "tool_intervals_epoch_s": [
+              [
+                1793039714.2121778,
+                1793039714.212221
+              ],
+              [
+                1793039733.9945543,
+                1793039733.9945889
+              ],
+              [
+                1793039748.7128446,
+                1793039748.7129004
+              ],
+              [
+                1793039751.5073912,
+                1793039751.5074635
+              ],
+              [
+                1793039752.6400583,
+                1793039752.6401424
+              ]
+            ]
+          },
+          {
+            "case": "orders",
+            "stage": 1,
+            "wall_s": 28.82129669599817,
+            "start": {
+              "epoch_ns": 1793039756569951638,
+              "monotonic_ns": 55211334889009,
+              "raw_ns": 55211084855420
+            },
+            "end": {
+              "epoch_ns": 1793039785391837522,
+              "monotonic_ns": 55240156775253,
+              "raw_ns": 55239906861488
+            },
+            "grade": {
+              "checks": 9,
+              "passed_checks": 9,
+              "failures": []
+            },
+            "requests": 4,
+            "timed_requests": 4,
+            "request_union_s": 28.481921911239624,
+            "model_prefill_s": 3.377625,
+            "model_decode_s": 24.83794,
+            "request_other_s": 0.26635691123962246,
+            "router_outside_backend_s": 0.018436104990541935,
+            "tool_union_s": 0.010353565216064453,
+            "tool_only_s": 0.010172128677368164,
+            "outside_requests_s": 0.3393747847585473,
+            "unattributed_s": 0.32920265608117916,
+            "unpaired_tool_events": 0,
+            "frontend_events": 11,
+            "generated_tokens": 2414,
+            "decoded_tokens": 2410,
+            "prompt_tokens": 2358,
+            "cache_tokens": 53730,
+            "max_context": 14970,
+            "cpu": {
+              "backend": {
+                "thread_cpu_s": 29.728556261944075,
+                "runnable_wait_s": 0.003125230999999999
+              },
+              "router": {
+                "thread_cpu_s": 0.3449044719999999,
+                "runnable_wait_s": 3.425e-05
+              },
+              "frontend": {
+                "thread_cpu_s": 0.18798940199999986,
+                "runnable_wait_s": 0.003324291999999999
+              }
+            },
+            "mean_sampled_gpu_util_percent": 82.2578125,
+            "request_intervals_epoch_s": [
+              [
+                1793039756.7209826,
+                1793039766.404045
+              ],
+              [
+                1793039766.4223354,
+                1793039779.0819712
+              ],
+              [
+                1793039779.0968137,
+                1793039781.8568785
+              ],
+              [
+                1793039781.9682302,
+                1793039785.347389
+              ]
+            ],
+            "tool_intervals_epoch_s": [
+              [
+                1793039766.4122581,
+                1793039766.4225168
+              ],
+              [
+                1793039779.0899272,
+                1793039779.0899782
+              ],
+              [
+                1793039781.9670372,
+                1793039781.967081
+              ]
+            ]
+          }
+        ],
+        "totals": {
+          "wall_s": 152.26158202300576,
+          "requests": 22,
+          "timed_requests": 22,
+          "request_union_s": 150.43102192878723,
+          "model_prefill_s": 35.153746,
+          "model_decode_s": 114.00797700000001,
+          "request_other_s": 1.2692989287872223,
+          "router_outside_backend_s": 0.10245908199431142,
+          "tool_union_s": 0.021636962890625,
+          "tool_only_s": 0.020353317260742188,
+          "outside_requests_s": 1.8305600942185265,
+          "unattributed_s": 1.8102067769577843,
+          "generated_tokens": 10943,
+          "decoded_tokens": 10921,
+          "prompt_tokens": 28652,
+          "decode_tokens_per_second": 95.79154272687427,
+          "all_grades_passed": true
+        },
+        "limitations": [
+          "Only new synthetic projects, their isolated router and their worker are measured.",
+          "NVML utilization is coarse telemetry, not a measure of microsecond GPU idle gaps.",
+          "CPU times sum over threads and can exceed wall time; scheduling counters are sampled every 200 ms.",
+          "Frontend tool boundaries are arrival observations with 10 ms polling; frontend buffering can collapse durations. Use outside_requests_s as the aggregate envelope, not tool_union_s as precise tool execution time.",
+          "Unattributed time includes frontend setup, transport, tool events without paired start/end, and teardown.",
+          "CUDA synchronization time can overlap GPU execution and must not be interpreted directly as avoidable delay."
+        ],
+        "cuda_trace": {
+          "capture_epoch_ns": 1793039621466764191,
+          "activity_records": {
+            "KERNEL": 1006232,
+            "MEMCPY": 114531,
+            "MEMSET": 73,
+            "GRAPH_TRACE": 8402
+          },
+          "graph_envelopes_included": true,
+          "phases": [
+            {
+              "case": "cache",
+              "stage": 0,
+              "request_s": 29.55772672,
+              "gpu_covered_request_s": 24.287428809,
+              "gpu_uncovered_request_s": 5.270297911,
+              "gpu_covered_phase_s": 24.287428809,
+              "synchronization_union_s": 16.898104469,
+              "synchronization_gpu_overlap_s": 16.704769818,
+              "synchronization_without_gpu_s": 0.193334651,
+              "capture_union_s": 0.195574561,
+              "capture_without_gpu_s": 0.195574561,
+              "kernel_launch_union_s": 6.396613827,
+              "kernel_launch_without_gpu_s": 0.190228779,
+              "top_cuda_apis": [
+                {
+                  "name": "cudaStreamSynchronize_v3020",
+                  "calls": 52267,
+                  "summed_s": 16.898104468998806
+                },
+                {
+                  "name": "cudaLaunchKernel_v7000",
+                  "calls": 277477,
+                  "summed_s": 6.396613827000262
+                },
+                {
+                  "name": "cudaMemcpyAsync_v3020",
+                  "calls": 19050,
+                  "summed_s": 0.6848426770000022
+                },
+                {
+                  "name": "cudaGraphLaunch_v10000",
+                  "calls": 1362,
+                  "summed_s": 0.30741445900000025
+                },
+                {
+                  "name": "cudaMallocHost_v3020",
+                  "calls": 3,
+                  "summed_s": 0.301833992
+                },
+                {
+                  "name": "cudaFreeHost_v3020",
+                  "calls": 3,
+                  "summed_s": 0.077280602
+                },
+                {
+                  "name": "cudaGraphDestroy_v10000",
+                  "calls": 51,
+                  "summed_s": 0.024089022
+                },
+                {
+                  "name": "cudaGraphInstantiate_v12000",
+                  "calls": 14,
+                  "summed_s": 0.014395863
+                },
+                {
+                  "name": "cudaGraphExecUpdate_v10020",
+                  "calls": 51,
+                  "summed_s": 0.013353904000000002
+                },
+                {
+                  "name": "cudaGraphExecDestroy_v10000",
+                  "calls": 14,
+                  "summed_s": 0.007096395
+                },
+                {
+                  "name": "cudaStreamEndCapture_v10000",
+                  "calls": 51,
+                  "summed_s": 0.0021563610000000003
+                },
+                {
+                  "name": "cudaMalloc_v3020",
+                  "calls": 1,
+                  "summed_s": 0.001375525
+                }
+              ]
+            },
+            {
+              "case": "cache",
+              "stage": 1,
+              "request_s": 40.373144064,
+              "gpu_covered_request_s": 31.44092561,
+              "gpu_uncovered_request_s": 8.932218454,
+              "gpu_covered_phase_s": 31.44092561,
+              "synchronization_union_s": 25.814885997,
+              "synchronization_gpu_overlap_s": 25.490616882,
+              "synchronization_without_gpu_s": 0.324269115,
+              "capture_union_s": 0.409513629,
+              "capture_without_gpu_s": 0.409513629,
+              "kernel_launch_union_s": 4.626698371,
+              "kernel_launch_without_gpu_s": 0.325223808,
+              "top_cuda_apis": [
+                {
+                  "name": "cudaStreamSynchronize_v3020",
+                  "calls": 88399,
+                  "summed_s": 25.81488599699611
+                },
+                {
+                  "name": "cudaLaunchKernel_v7000",
+                  "calls": 353978,
+                  "summed_s": 4.626698370999682
+                },
+                {
+                  "name": "cudaMemcpyAsync_v3020",
+                  "calls": 30912,
+                  "summed_s": 1.2325462379999954
+                },
+                {
+                  "name": "cudaGraphLaunch_v10000",
+                  "calls": 2189,
+                  "summed_s": 0.8179406909999987
+                },
+                {
+                  "name": "cudaGraphDestroy_v10000",
+                  "calls": 86,
+                  "summed_s": 0.05747097899999999
+                },
+                {
+                  "name": "cudaGraphExecUpdate_v10020",
+                  "calls": 86,
+                  "summed_s": 0.04034043599999999
+                },
+                {
+                  "name": "cudaStreamEndCapture_v10000",
+                  "calls": 86,
+                  "summed_s": 0.0071116050000000035
+                },
+                {
+                  "name": "cudaGraphInstantiate_v12000",
+                  "calls": 22,
+                  "summed_s": 0.004170325
+                },
+                {
+                  "name": "cudaGraphExecDestroy_v10000",
+                  "calls": 22,
+                  "summed_s": 0.003074008
+                },
+                {
+                  "name": "cudaStreamBeginCapture_v10000",
+                  "calls": 86,
+                  "summed_s": 0.0016310670000000004
+                }
+              ]
+            },
+            {
+              "case": "orders",
+              "stage": 0,
+              "request_s": 52.018229248,
+              "gpu_covered_request_s": 44.773725513,
+              "gpu_uncovered_request_s": 7.244503735,
+              "gpu_covered_phase_s": 44.773725513,
+              "synchronization_union_s": 35.656668393,
+              "synchronization_gpu_overlap_s": 35.317631867,
+              "synchronization_without_gpu_s": 0.339036526,
+              "capture_union_s": 0.275590762,
+              "capture_without_gpu_s": 0.275590762,
+              "kernel_launch_union_s": 8.043455413,
+              "kernel_launch_without_gpu_s": 0.248966097,
+              "top_cuda_apis": [
+                {
+                  "name": "cudaStreamSynchronize_v3020",
+                  "calls": 110795,
+                  "summed_s": 35.65666839299316
+                },
+                {
+                  "name": "cudaLaunchKernel_v7000",
+                  "calls": 358187,
+                  "summed_s": 8.04345541299988
+                },
+                {
+                  "name": "cudaMemcpyAsync_v3020",
+                  "calls": 38635,
+                  "summed_s": 0.6990446899999991
+                },
+                {
+                  "name": "cudaGraphLaunch_v10000",
+                  "calls": 3060,
+                  "summed_s": 0.6867514679999995
+                },
+                {
+                  "name": "cudaGraphDestroy_v10000",
+                  "calls": 70,
+                  "summed_s": 0.032249327000000015
+                },
+                {
+                  "name": "cudaGraphExecUpdate_v10020",
+                  "calls": 70,
+                  "summed_s": 0.019114915
+                },
+                {
+                  "name": "cudaStreamEndCapture_v10000",
+                  "calls": 70,
+                  "summed_s": 0.003623870999999998
+                },
+                {
+                  "name": "cudaGraphInstantiate_v12000",
+                  "calls": 10,
+                  "summed_s": 0.001738023
+                },
+                {
+                  "name": "cudaGraphExecDestroy_v10000",
+                  "calls": 10,
+                  "summed_s": 0.0013984569999999999
+                },
+                {
+                  "name": "cudaStreamBeginCapture_v10000",
+                  "calls": 70,
+                  "summed_s": 0.0010063239999999998
+                }
+              ]
+            },
+            {
+              "case": "orders",
+              "stage": 1,
+              "request_s": 28.481922048,
+              "gpu_covered_request_s": 24.032641558,
+              "gpu_uncovered_request_s": 4.44928049,
+              "gpu_covered_phase_s": 24.032641558,
+              "synchronization_union_s": 20.541574954,
+              "synchronization_gpu_overlap_s": 20.331451288,
+              "synchronization_without_gpu_s": 0.210123666,
+              "capture_union_s": 0.24867815,
+              "capture_without_gpu_s": 0.24867815,
+              "kernel_launch_union_s": 2.867926494,
+              "kernel_launch_without_gpu_s": 0.184923448,
+              "top_cuda_apis": [
+                {
+                  "name": "cudaStreamSynchronize_v3020",
+                  "calls": 68258,
+                  "summed_s": 20.541574953998047
+                },
+                {
+                  "name": "cudaLaunchKernel_v7000",
+                  "calls": 247784,
+                  "summed_s": 2.86792649399994
+                },
+                {
+                  "name": "cudaMemcpyAsync_v3020",
+                  "calls": 23919,
+                  "summed_s": 0.6628165660000034
+                },
+                {
+                  "name": "cudaGraphLaunch_v10000",
+                  "calls": 1762,
+                  "summed_s": 0.41118353500000054
+                },
+                {
+                  "name": "cudaGraphDestroy_v10000",
+                  "calls": 57,
+                  "summed_s": 0.029411713000000006
+                },
+                {
+                  "name": "cudaGraphExecUpdate_v10020",
+                  "calls": 57,
+                  "summed_s": 0.016400792000000004
+                },
+                {
+                  "name": "cudaStreamEndCapture_v10000",
+                  "calls": 57,
+                  "summed_s": 0.0032555980000000006
+                },
+                {
+                  "name": "cudaGraphInstantiate_v12000",
+                  "calls": 10,
+                  "summed_s": 0.0018702799999999998
+                },
+                {
+                  "name": "cudaGraphExecDestroy_v10000",
+                  "calls": 10,
+                  "summed_s": 0.001402498
+                },
+                {
+                  "name": "cudaStreamBeginCapture_v10000",
+                  "calls": 57,
+                  "summed_s": 0.0007992230000000003
+                }
+              ]
+            }
+          ],
+          "top_kernels": [
+            {
+              "name": "mul_mat_q",
+              "calls": 158462,
+              "summed_s": 22.589199498
+            },
+            {
+              "name": "gated_delta_net_cuda",
+              "calls": 15600,
+              "summed_s": 4.5151388059999995
+            },
+            {
+              "name": "flash_attn_ext_f16",
+              "calls": 5045,
+              "summed_s": 2.306083257
+            },
+            {
+              "name": "mul_mat_q_stream_k_fixup",
+              "calls": 129330,
+              "summed_s": 1.606388712
+            },
+            {
+              "name": "quantize_mmq_q8_1",
+              "calls": 158462,
+              "summed_s": 0.939461668
+            },
+            {
+              "name": "rms_norm_f32",
+              "calls": 69523,
+              "summed_s": 0.837351544
+            },
+            {
+              "name": "unary_gated_op_kernel",
+              "calls": 41445,
+              "summed_s": 0.737453703
+            },
+            {
+              "name": "cpy_scalar",
+              "calls": 145600,
+              "summed_s": 0.535741177
+            },
+            {
+              "name": "concat_non_cont",
+              "calls": 15120,
+              "summed_s": 0.459506174
+            },
+            {
+              "name": "dequantize_block_q8_0_f16",
+              "calls": 10080,
+              "summed_s": 0.40030245799999997
+            },
+            {
+              "name": "k_bin_bcast",
+              "calls": 71629,
+              "summed_s": 0.395371784
+            },
+            {
+              "name": "ssm_conv_long_token_f32",
+              "calls": 6864,
+              "summed_s": 0.2565759
+            },
+            {
+              "name": "mul_mat_vec_q",
+              "calls": 5242,
+              "summed_s": 0.246150097
+            },
+            {
+              "name": "k_set_rows_quant",
+              "calls": 13060,
+              "summed_s": 0.163308113
+            },
+            {
+              "name": "k_get_rows_float_vec",
+              "calls": 15618,
+              "summed_s": 0.129121356
+            },
+            {
+              "name": "l2_norm_f32",
+              "calls": 31200,
+              "summed_s": 0.12529337799999998
+            },
+            {
+              "name": "fwht_cuda",
+              "calls": 23470,
+              "summed_s": 0.09847308799999999
+            },
+            {
+              "name": "rope_multi",
+              "calls": 10400,
+              "summed_s": 0.053010527999999994
+            },
+            {
+              "name": "unary_op_kernel",
+              "calls": 30720,
+              "summed_s": 0.047187452000000005
+            },
+            {
+              "name": "k_get_rows_float",
+              "calls": 15778,
+              "summed_s": 0.044038571
+            }
+          ],
+          "totals": {
+            "request_s": 150.43102208,
+            "gpu_covered_request_s": 124.53472149000001,
+            "gpu_uncovered_request_s": 25.89630059,
+            "gpu_covered_phase_s": 124.53472149000001,
+            "synchronization_union_s": 98.911233813,
+            "synchronization_gpu_overlap_s": 97.844469855,
+            "synchronization_without_gpu_s": 1.066763958,
+            "capture_union_s": 1.129357102,
+            "capture_without_gpu_s": 1.129357102,
+            "kernel_launch_union_s": 21.934694105000002,
+            "kernel_launch_without_gpu_s": 0.949342132
+          },
+          "caveats": [
+            "Graph envelopes include internal node gaps; graph coverage is an upper bound on GPU activity.",
+            "Uncovered time includes CPU work, launch gaps and instrumentation; it is not automatically recoverable.",
+            "Summed API time may overlap across threads; synchronization unions and GPU overlap are deduplicated."
+          ]
+        }
+      }
+    },
+    "nsys-cpu-nodes": {
+      "evidence_directory": "/tmp/marathon-wait-nsys-cpu-nodes",
+      "profile_protocol": {
+        "nsys": "/tmp/marathon-profiling-tools/extracted/opt/nvidia/nsight-systems/2025.5.2",
+        "graph_trace": "node",
+        "cpu_sampling": true,
+        "phases": 2,
+        "cases": [
+          "cache"
+        ],
+        "scope": "Profile complete synthetic Marathon tasks without production/private state.\n\nReuses the isolated frontend/router and independent graders. Timelines contain\nonly phase/event metadata, process scheduling counters and GPU telemetry. Raw\nagent output belongs exclusively to this run's new synthetic projects.\n",
+        "production_config_sha256": "899b09266ffc8aa6a59eccd77292b798afa2a896c717b50f8e267a1f4f1585bb",
+        "harness_sha256": "cc2e63fda8398bae51a012d1add11e89aefc6339b783b3f934f3b8fabe044786",
+        "benchmark_harness_sha256": "49585139e9ddb0b08e98ccfc8124b2b35de5e7bee07c5ca27ad76c703eb95997",
+        "base_harness_sha256": "a37d1a7534777060c3beac636f403c5926596a5123b1755b19c727770230f4f3",
+        "frontend_sha256": "f21f988297107a9402daa201fdb5983710f5b9a216e8efcf42fa49b08db74145",
+        "application_revision": "50fc8419699124ecdf3ac44a4f815edf6e2d08a9",
+        "cpu_sample_interval_s": 0.2,
+        "frontend_event_poll_s": 0.01,
+        "profiler_scope": "Isolated worker process tree only; no system-wide traces"
+      },
+      "runtime_protocol": {
+        "profile": {
+          "depth": 8,
+          "ubatch": 256,
+          "context": 196000,
+          "draft_ubatch": 64,
+          "draft_p_min": 0
+        },
+        "gpu": 3,
+        "image": "sha256:d7934e214a6604aa22ed564e454d8be70e3e79c9c8d40b5f46151398c396921a",
+        "sampling": {
+          "seed": 424242,
+          "temp": 0,
+          "top-p": 0.95,
+          "top-k": 20
+        },
+        "alias": "runtime-study",
+        "config_sha256": "9acf4cd224b864cf27436080f7e756cc2311651e88286b19fca9f3c0d88a4234",
+        "harness_sha256": "141005236c30a437f84dfc30582e2de6ac9be4a9bf4acec8fbb5362bb99521a8",
+        "gpu_state": "NVIDIA GeForce RTX 3090, 15, 24576, 250.00, 43.49, 52, 210",
+        "privacy": "New synthetic fixtures only"
+      },
+      "grammar_backend_sampling_fallback_count": 14,
+      "analysis": {
+        "phases": [
+          {
+            "case": "cache",
+            "stage": 0,
+            "wall_s": 34.9784863140012,
+            "start": {
+              "epoch_ns": 1793040271787744319,
+              "monotonic_ns": 55726552681990,
+              "raw_ns": 55726302593218
+            },
+            "end": {
+              "epoch_ns": 1793040306766887254,
+              "monotonic_ns": 55761531824805,
+              "raw_ns": 55761281753353
+            },
+            "grade": {
+              "checks": 5,
+              "passed_checks": 5,
+              "failures": []
+            },
+            "requests": 8,
+            "timed_requests": 8,
+            "request_union_s": 34.32472467422485,
+            "model_prefill_s": 12.499935,
+            "model_decode_s": 21.406941,
+            "request_other_s": 0.41784867422485306,
+            "router_outside_backend_s": 0.039090327016310766,
+            "tool_union_s": 0.00040531158447265625,
+            "tool_only_s": 0.00040531158447265625,
+            "outside_requests_s": 0.6537616397763486,
+            "unattributed_s": 0.653356328191876,
+            "unpaired_tool_events": 0,
+            "frontend_events": 21,
+            "generated_tokens": 1929,
+            "decoded_tokens": 1921,
+            "prompt_tokens": 10660,
+            "cache_tokens": 67799,
+            "max_context": 10981,
+            "cpu": {
+              "backend": {
+                "thread_cpu_s": 37.835649698306796,
+                "runnable_wait_s": 0.009916108999999992
+              },
+              "router": {
+                "thread_cpu_s": 0.33040415900000003,
+                "runnable_wait_s": 0.00022412000000000002
+              },
+              "frontend": {
+                "thread_cpu_s": 0.23543090900000013,
+                "runnable_wait_s": 0.0022180320000000004
+              }
+            },
+            "mean_sampled_gpu_util_percent": 77.63870967741936,
+            "request_intervals_epoch_s": [
+              [
+                1793040272.0213275,
+                1793040281.709234
+              ],
+              [
+                1793040281.777599,
+                1793040285.8669562
+              ],
+              [
+                1793040285.8834176,
+                1793040294.9818718
+              ],
+              [
+                1793040294.9979908,
+                1793040297.5376117
+              ],
+              [
+                1793040297.5867193,
+                1793040298.4551065
+              ],
+              [
+                1793040298.5545895,
+                1793040301.2881384
+              ],
+              [
+                1793040301.305373,
+                1793040303.2875822
+              ],
+              [
+                1793040303.382002,
+                1793040306.7072427
+              ]
+            ],
+            "tool_intervals_epoch_s": [
+              [
+                1793040281.7714324,
+                1793040281.7714899
+              ],
+              [
+                1793040285.8749168,
+                1793040285.8749344
+              ],
+              [
+                1793040294.9924285,
+                1793040294.992447
+              ],
+              [
+                1793040297.5814779,
+                1793040297.5815618
+              ],
+              [
+                1793040298.5530078,
+                1793040298.5530868
+              ],
+              [
+                1793040301.3040543,
+                1793040301.3041017
+              ],
+              [
+                1793040303.37886,
+                1793040303.3789616
+              ]
+            ]
+          },
+          {
+            "case": "cache",
+            "stage": 1,
+            "wall_s": 41.045323029997235,
+            "start": {
+              "epoch_ns": 1793040306836124911,
+              "monotonic_ns": 55761601062582,
+              "raw_ns": 55761350991281
+            },
+            "end": {
+              "epoch_ns": 1793040347882103742,
+              "monotonic_ns": 55802647041213,
+              "raw_ns": 55802396998121
+            },
+            "grade": {
+              "checks": 9,
+              "passed_checks": 9,
+              "failures": []
+            },
+            "requests": 6,
+            "timed_requests": 6,
+            "request_union_s": 40.63466119766235,
+            "model_prefill_s": 4.84425,
+            "model_decode_s": 35.366777,
+            "request_other_s": 0.4236341976623521,
+            "router_outside_backend_s": 0.031926928997563664,
+            "tool_union_s": 0.000171661376953125,
+            "tool_only_s": 0.000171661376953125,
+            "outside_requests_s": 0.4106618323348812,
+            "unattributed_s": 0.41049017095792806,
+            "unpaired_tool_events": 0,
+            "frontend_events": 14,
+            "generated_tokens": 3195,
+            "decoded_tokens": 3189,
+            "prompt_tokens": 3661,
+            "cache_tokens": 77853,
+            "max_context": 14997,
+            "cpu": {
+              "backend": {
+                "thread_cpu_s": 45.97070717352668,
+                "runnable_wait_s": 0.0061753949999999985
+              },
+              "router": {
+                "thread_cpu_s": 0.4610636780000003,
+                "runnable_wait_s": 0.00022191
+              },
+              "frontend": {
+                "thread_cpu_s": 0.21762077299999985,
+                "runnable_wait_s": 0.0037757110000000006
+              }
+            },
+            "mean_sampled_gpu_util_percent": 77.51648351648352,
+            "request_intervals_epoch_s": [
+              [
+                1793040306.9877834,
+                1793040324.0347753
+              ],
+              [
+                1793040324.0489864,
+                1793040326.6609523
+              ],
+              [
+                1793040326.72415,
+                1793040332.0960426
+              ],
+              [
+                1793040332.1114902,
+                1793040341.4706445
+              ],
+              [
+                1793040341.4864821,
+                1793040343.9843323
+              ],
+              [
+                1793040344.079209,
+                1793040347.8260155
+              ]
+            ],
+            "tool_intervals_epoch_s": [
+              [
+                1793040326.7144501,
+                1793040326.7145035
+              ],
+              [
+                1793040332.1071584,
+                1793040332.1071932
+              ],
+              [
+                1793040341.4844704,
+                1793040341.484501
+              ],
+              [
+                1793040344.07794,
+                1793040344.077993
+              ]
+            ]
+          }
+        ],
+        "totals": {
+          "wall_s": 76.02380934399844,
+          "requests": 14,
+          "timed_requests": 14,
+          "request_union_s": 74.9593858718872,
+          "model_prefill_s": 17.344185,
+          "model_decode_s": 56.773718,
+          "request_other_s": 0.8414828718872052,
+          "router_outside_backend_s": 0.07101725601387443,
+          "tool_union_s": 0.0005769729614257812,
+          "tool_only_s": 0.0005769729614257812,
+          "outside_requests_s": 1.0644234721112298,
+          "unattributed_s": 1.063846499149804,
+          "generated_tokens": 5124,
+          "decoded_tokens": 5110,
+          "prompt_tokens": 14321,
+          "decode_tokens_per_second": 90.00643572436104,
+          "all_grades_passed": true
+        },
+        "limitations": [
+          "Only new synthetic projects, their isolated router and their worker are measured.",
+          "NVML utilization is coarse telemetry, not a measure of microsecond GPU idle gaps.",
+          "CPU times sum over threads and can exceed wall time; scheduling counters are sampled every 200 ms.",
+          "Frontend tool boundaries are arrival observations with 10 ms polling; frontend buffering can collapse durations. Use outside_requests_s as the aggregate envelope, not tool_union_s as precise tool execution time.",
+          "Unattributed time includes frontend setup, transport, tool events without paired start/end, and teardown.",
+          "CUDA synchronization time can overlap GPU execution and must not be interpreted directly as avoidable delay."
+        ],
+        "cuda_trace": {
+          "capture_epoch_ns": 1793040260367195560,
+          "activity_records": {
+            "KERNEL": 3779176,
+            "MEMCPY": 122344,
+            "MEMSET": 415,
+            "GRAPH_TRACE": 0
+          },
+          "graph_envelopes_included": false,
+          "phases": [
+            {
+              "case": "cache",
+              "stage": 0,
+              "request_s": 34.324724992,
+              "gpu_covered_request_s": 27.1336496,
+              "gpu_uncovered_request_s": 7.191075392,
+              "gaps_inside_reconstructed_graphs_s": 0.084507858,
+              "gaps_outside_graph_envelopes_s": 7.106567534,
+              "gpu_covered_phase_s": 27.1336496,
+              "synchronization_union_s": 19.41449747,
+              "synchronization_gpu_overlap_s": 19.119535438,
+              "synchronization_without_gpu_s": 0.294962032,
+              "capture_union_s": 0.293642592,
+              "capture_without_gpu_s": 0.293642592,
+              "kernel_launch_union_s": 6.724906062,
+              "kernel_launch_without_gpu_s": 0.265206469,
+              "top_cuda_apis": [
+                {
+                  "name": "cudaStreamSynchronize_v3020",
+                  "calls": 61829,
+                  "summed_s": 19.414497469998853
+                },
+                {
+                  "name": "cudaLaunchKernel_v7000",
+                  "calls": 310567,
+                  "summed_s": 6.724906062000233
+                },
+                {
+                  "name": "cudaGraphLaunch_v10000",
+                  "calls": 1599,
+                  "summed_s": 1.8547501769999988
+                },
+                {
+                  "name": "cudaMemcpyAsync_v3020",
+                  "calls": 22583,
+                  "summed_s": 0.743006683
+                },
+                {
+                  "name": "cudaMallocHost_v3020",
+                  "calls": 3,
+                  "summed_s": 0.270418553
+                },
+                {
+                  "name": "cudaFreeHost_v3020",
+                  "calls": 3,
+                  "summed_s": 0.076345899
+                },
+                {
+                  "name": "cudaGraphDestroy_v10000",
+                  "calls": 62,
+                  "summed_s": 0.027104944
+                },
+                {
+                  "name": "cudaGraphInstantiate_v12000",
+                  "calls": 14,
+                  "summed_s": 0.024935942
+                },
+                {
+                  "name": "cudaGraphExecUpdate_v10020",
+                  "calls": 62,
+                  "summed_s": 0.017894803000000004
+                },
+                {
+                  "name": "cudaGraphExecDestroy_v10000",
+                  "calls": 14,
+                  "summed_s": 0.006608791
+                },
+                {
+                  "name": "cudaStreamEndCapture_v10000",
+                  "calls": 62,
+                  "summed_s": 0.0030729119999999997
+                },
+                {
+                  "name": "cudaMalloc_v3020",
+                  "calls": 1,
+                  "summed_s": 0.00146122
+                }
+              ]
+            },
+            {
+              "case": "cache",
+              "stage": 1,
+              "request_s": 40.63466112,
+              "gpu_covered_request_s": 31.442683506,
+              "gpu_uncovered_request_s": 9.191977614,
+              "gaps_inside_reconstructed_graphs_s": 0.126444389,
+              "gaps_outside_graph_envelopes_s": 9.065533225,
+              "gpu_covered_phase_s": 31.442683506,
+              "synchronization_union_s": 26.110366023,
+              "synchronization_gpu_overlap_s": 25.704404703,
+              "synchronization_without_gpu_s": 0.40596132,
+              "capture_union_s": 0.481232978,
+              "capture_without_gpu_s": 0.481232978,
+              "kernel_launch_union_s": 4.42675926,
+              "kernel_launch_without_gpu_s": 0.366019623,
+              "top_cuda_apis": [
+                {
+                  "name": "cudaStreamSynchronize_v3020",
+                  "calls": 89682,
+                  "summed_s": 26.110366022999646
+                },
+                {
+                  "name": "cudaLaunchKernel_v7000",
+                  "calls": 373632,
+                  "summed_s": 4.426759259999566
+                },
+                {
+                  "name": "cudaGraphLaunch_v10000",
+                  "calls": 2254,
+                  "summed_s": 2.894941426000003
+                },
+                {
+                  "name": "cudaMemcpyAsync_v3020",
+                  "calls": 31808,
+                  "summed_s": 1.104673646000007
+                },
+                {
+                  "name": "cudaMallocHost_v3020",
+                  "calls": 1,
+                  "summed_s": 0.185705703
+                },
+                {
+                  "name": "cudaFreeHost_v3020",
+                  "calls": 1,
+                  "summed_s": 0.068775578
+                },
+                {
+                  "name": "cudaGraphDestroy_v10000",
+                  "calls": 90,
+                  "summed_s": 0.04464563600000001
+                },
+                {
+                  "name": "cudaGraphExecUpdate_v10020",
+                  "calls": 90,
+                  "summed_s": 0.028399792999999996
+                },
+                {
+                  "name": "cudaGraphInstantiate_v12000",
+                  "calls": 24,
+                  "summed_s": 0.0073549129999999985
+                },
+                {
+                  "name": "cudaStreamEndCapture_v10000",
+                  "calls": 90,
+                  "summed_s": 0.005013410000000002
+                },
+                {
+                  "name": "cudaGraphExecDestroy_v10000",
+                  "calls": 24,
+                  "summed_s": 0.0033529000000000007
+                },
+                {
+                  "name": "cudaStreamBeginCapture_v10000",
+                  "calls": 90,
+                  "summed_s": 0.00041622999999999996
+                }
+              ]
+            }
+          ],
+          "top_kernels": [
+            {
+              "name": "mul_mat_q",
+              "calls": 588142,
+              "summed_s": 35.637546724
+            },
+            {
+              "name": "gated_delta_net_cuda",
+              "calls": 51312,
+              "summed_s": 3.827084593
+            },
+            {
+              "name": "mul_mat_q_stream_k_fixup",
+              "calls": 528280,
+              "summed_s": 3.576456713
+            },
+            {
+              "name": "flash_attn_ext_f16",
+              "calls": 21866,
+              "summed_s": 2.541747111
+            },
+            {
+              "name": "dequantize_block_q8_0_f16",
+              "calls": 34112,
+              "summed_s": 1.494599895
+            },
+            {
+              "name": "quantize_mmq_q8_1",
+              "calls": 588142,
+              "summed_s": 1.450243593
+            },
+            {
+              "name": "rms_norm_f32",
+              "calls": 251099,
+              "summed_s": 1.33087321
+            },
+            {
+              "name": "cpy_scalar",
+              "calls": 478912,
+              "summed_s": 1.3307844210000002
+            },
+            {
+              "name": "concat_non_cont",
+              "calls": 51168,
+              "summed_s": 0.901253489
+            },
+            {
+              "name": "k_bin_bcast",
+              "calls": 343930,
+              "summed_s": 0.841359109
+            },
+            {
+              "name": "k_set_rows_quant",
+              "calls": 56288,
+              "summed_s": 0.6669866010000001
+            },
+            {
+              "name": "unary_gated_op_kernel",
+              "calls": 141594,
+              "summed_s": 0.6669068380000001
+            },
+            {
+              "name": "k_get_rows_float_vec",
+              "calls": 51324,
+              "summed_s": 0.39860359700000003
+            },
+            {
+              "name": "l2_norm_f32",
+              "calls": 102624,
+              "summed_s": 0.22710886400000002
+            },
+            {
+              "name": "flash_attn_stream_k_fixup_uniform",
+              "calls": 20714,
+              "summed_s": 0.197931162
+            },
+            {
+              "name": "fwht_cuda",
+              "calls": 100116,
+              "summed_s": 0.191189018
+            },
+            {
+              "name": "top_k_16_stage1",
+              "calls": 962,
+              "summed_s": 0.151629063
+            },
+            {
+              "name": "ssm_conv_f32",
+              "calls": 47664,
+              "summed_s": 0.151605988
+            },
+            {
+              "name": "unary_op_kernel",
+              "calls": 102480,
+              "summed_s": 0.139245098
+            },
+            {
+              "name": "ssm_conv_long_token_f32",
+              "calls": 3648,
+              "summed_s": 0.128521185
+            }
+          ],
+          "cpu_stack_samples": {
+            "all_request_samples": {
+              "samples": 21499,
+              "samples_with_backtrace": 21499,
+              "broken_backtrace_samples": 5376,
+              "inclusive_sampler_samples": 444,
+              "inclusive_grammar_samples": 41,
+              "top_leaf_modules": [
+                [
+                  "/usr/lib/x86_64-linux-gnu/libcuda.so.580.178.04",
+                  12913
+                ],
+                [
+                  "[vdso]",
+                  2005
+                ],
+                [
+                  "/usr/lib/x86_64-linux-gnu/libc.so.6",
+                  1885
+                ],
+                [
+                  "/nsys/target-linux-x64/libToolsInjection64.so",
+                  1186
+                ],
+                [
+                  "/nsys/target-linux-x64/libcupti.so.13.1",
+                  1160
+                ],
+                [
+                  "/app/libllama.so.0.3.0",
+                  613
+                ],
+                [
+                  "/app/libllama-common.so.0.3.0",
+                  463
+                ],
+                [
+                  "[kernel.kallsyms]",
+                  441
+                ],
+                [
+                  "/app/libggml-base.so.0.22.0",
+                  395
+                ],
+                [
+                  "/app/libggml-cuda.so",
+                  240
+                ],
+                [
+                  "/usr/local/cuda-12.8/targets/x86_64-linux/lib/libcudart.so.12.8.90",
+                  94
+                ],
+                [
+                  "/usr/lib/x86_64-linux-gnu/libstdc++.so.6.0.33",
+                  43
+                ]
+              ],
+              "top_named_leaf_functions": [
+                [
+                  "common_sampler_sample(common_sampler*, llama_context*, int, bool)",
+                  373
+                ],
+                [
+                  "__pthread_mutex_unlock",
+                  287
+                ],
+                [
+                  "__pthread_mutex_trylock",
+                  179
+                ],
+                [
+                  "llama_token_data_array_partial_sort_inplace(llama_token_data_array*, int)",
+                  174
+                ],
+                [
+                  "llama_kv_cache::seq_rm(int, int, int)",
+                  138
+                ],
+                [
+                  "__pthread_mutex_lock",
+                  98
+                ],
+                [
+                  "llama_batch_allocr::init(llama_batch const&, llama_vocab const&, llama_memory_i const*, unsigned int, unsigned int, bool)",
+                  71
+                ],
+                [
+                  "ggml_backend_sched_split_graph",
+                  69
+                ],
+                [
+                  "__libc_malloc",
+                  68
+                ],
+                [
+                  "ggml_cuda_mmq_get_config_ampere(ggml_type, int, bool)",
+                  67
+                ],
+                [
+                  "dequantize_row_iq4_xs",
+                  63
+                ],
+                [
+                  "__clock_gettime",
+                  60
+                ],
+                [
+                  "ggml_cuda_graph_update_required(ggml_backend_cuda_context*, ggml_cgraph*)",
+                  39
+                ],
+                [
+                  "__pthread_getspecific",
+                  36
+                ],
+                [
+                  "ggml_gallocr_alloc_graph",
+                  36
+                ]
+              ]
+            },
+            "gpu_uncovered_samples": {
+              "samples": 4793,
+              "samples_with_backtrace": 4793,
+              "broken_backtrace_samples": 1160,
+              "inclusive_sampler_samples": 444,
+              "inclusive_grammar_samples": 29,
+              "top_leaf_modules": [
+                [
+                  "/usr/lib/x86_64-linux-gnu/libc.so.6",
+                  1205
+                ],
+                [
+                  "/usr/lib/x86_64-linux-gnu/libcuda.so.580.178.04",
+                  900
+                ],
+                [
+                  "/nsys/target-linux-x64/libcupti.so.13.1",
+                  731
+                ],
+                [
+                  "/app/libllama.so.0.3.0",
+                  595
+                ],
+                [
+                  "/app/libllama-common.so.0.3.0",
+                  460
+                ],
+                [
+                  "/app/libggml-base.so.0.22.0",
+                  332
+                ],
+                [
+                  "/nsys/target-linux-x64/libToolsInjection64.so",
+                  263
+                ],
+                [
+                  "/app/libggml-cuda.so",
+                  109
+                ],
+                [
+                  "[kernel.kallsyms]",
+                  65
+                ],
+                [
+                  "/usr/lib/x86_64-linux-gnu/libstdc++.so.6.0.33",
+                  43
+                ],
+                [
+                  "/app/libllama-server-impl.so",
+                  34
+                ],
+                [
+                  "[vdso]",
+                  25
+                ]
+              ],
+              "top_named_leaf_functions": [
+                [
+                  "common_sampler_sample(common_sampler*, llama_context*, int, bool)",
+                  373
+                ],
+                [
+                  "llama_token_data_array_partial_sort_inplace(llama_token_data_array*, int)",
+                  174
+                ],
+                [
+                  "llama_kv_cache::seq_rm(int, int, int)",
+                  135
+                ],
+                [
+                  "__pthread_mutex_unlock",
+                  127
+                ],
+                [
+                  "__pthread_mutex_trylock",
+                  72
+                ],
+                [
+                  "llama_batch_allocr::init(llama_batch const&, llama_vocab const&, llama_memory_i const*, unsigned int, unsigned int, bool)",
+                  71
+                ],
+                [
+                  "ggml_backend_sched_split_graph",
+                  67
+                ],
+                [
+                  "__libc_malloc",
+                  57
+                ],
+                [
+                  "dequantize_row_iq4_xs",
+                  48
+                ],
+                [
+                  "ggml_cuda_graph_update_required(ggml_backend_cuda_context*, ggml_cgraph*)",
+                  39
+                ],
+                [
+                  "std::_Hashtable<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::pair<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > > const, int>, std::allocator<std::pair<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > > const, int> >, std::__detail::_Select1st, std::equal_to<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > > >, llama_vocab::impl::pair_hash, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits<true, false, true> >::_M_find_before_node(unsigned long, std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > > const&, unsigned long) const",
+                  33
+                ],
+                [
+                  "ggml_gallocr_alloc_graph",
+                  30
+                ],
+                [
+                  "ggml_visit_parents_graph",
+                  30
+                ],
+                [
+                  "ggml_gallocr_reserve_n_impl",
+                  27
+                ],
+                [
+                  "__libc_free",
+                  25
+                ]
+              ]
+            },
+            "outside_graph_envelopes_samples": {
+              "samples": 4731,
+              "samples_with_backtrace": 4731,
+              "broken_backtrace_samples": 1142,
+              "inclusive_sampler_samples": 444,
+              "inclusive_grammar_samples": 29,
+              "top_leaf_modules": [
+                [
+                  "/usr/lib/x86_64-linux-gnu/libc.so.6",
+                  1200
+                ],
+                [
+                  "/usr/lib/x86_64-linux-gnu/libcuda.so.580.178.04",
+                  850
+                ],
+                [
+                  "/nsys/target-linux-x64/libcupti.so.13.1",
+                  731
+                ],
+                [
+                  "/app/libllama.so.0.3.0",
+                  595
+                ],
+                [
+                  "/app/libllama-common.so.0.3.0",
+                  460
+                ],
+                [
+                  "/app/libggml-base.so.0.22.0",
+                  332
+                ],
+                [
+                  "/nsys/target-linux-x64/libToolsInjection64.so",
+                  262
+                ],
+                [
+                  "/app/libggml-cuda.so",
+                  109
+                ],
+                [
+                  "[kernel.kallsyms]",
+                  65
+                ],
+                [
+                  "/usr/lib/x86_64-linux-gnu/libstdc++.so.6.0.33",
+                  43
+                ],
+                [
+                  "/app/libllama-server-impl.so",
+                  34
+                ],
+                [
+                  "/usr/local/cuda-12.8/targets/x86_64-linux/lib/libcudart.so.12.8.90",
+                  24
+                ]
+              ],
+              "top_named_leaf_functions": [
+                [
+                  "common_sampler_sample(common_sampler*, llama_context*, int, bool)",
+                  373
+                ],
+                [
+                  "llama_token_data_array_partial_sort_inplace(llama_token_data_array*, int)",
+                  174
+                ],
+                [
+                  "llama_kv_cache::seq_rm(int, int, int)",
+                  135
+                ],
+                [
+                  "__pthread_mutex_unlock",
+                  126
+                ],
+                [
+                  "llama_batch_allocr::init(llama_batch const&, llama_vocab const&, llama_memory_i const*, unsigned int, unsigned int, bool)",
+                  71
+                ],
+                [
+                  "__pthread_mutex_trylock",
+                  71
+                ],
+                [
+                  "ggml_backend_sched_split_graph",
+                  67
+                ],
+                [
+                  "__libc_malloc",
+                  57
+                ],
+                [
+                  "dequantize_row_iq4_xs",
+                  48
+                ],
+                [
+                  "ggml_cuda_graph_update_required(ggml_backend_cuda_context*, ggml_cgraph*)",
+                  39
+                ],
+                [
+                  "std::_Hashtable<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::pair<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > > const, int>, std::allocator<std::pair<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > > const, int> >, std::__detail::_Select1st, std::equal_to<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > > >, llama_vocab::impl::pair_hash, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits<true, false, true> >::_M_find_before_node(unsigned long, std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > > const&, unsigned long) const",
+                  33
+                ],
+                [
+                  "ggml_gallocr_alloc_graph",
+                  30
+                ],
+                [
+                  "ggml_visit_parents_graph",
+                  30
+                ],
+                [
+                  "ggml_gallocr_reserve_n_impl",
+                  27
+                ],
+                [
+                  "__libc_free",
+                  25
+                ]
+              ]
+            },
+            "caveats": [
+              "CPU sample shares describe sampled execution, not elapsed wall time or proven recoverable delays.",
+              "Only available backtraces identify inclusive functions; broken or missing stacks limit attribution.",
+              "Nsight instrumentation executes within the sampled target and contributes overhead.",
+              "Node-mode graph envelopes are reconstructed from kernels sharing a graph launch correlation ID."
+            ]
+          },
+          "totals": {
+            "request_s": 74.959386112,
+            "gpu_covered_request_s": 58.576333106,
+            "gpu_uncovered_request_s": 16.383053006,
+            "gaps_inside_reconstructed_graphs_s": 0.21095224699999998,
+            "gaps_outside_graph_envelopes_s": 16.172100759,
+            "gpu_covered_phase_s": 58.576333106,
+            "synchronization_union_s": 45.524863493,
+            "synchronization_gpu_overlap_s": 44.823940141,
+            "synchronization_without_gpu_s": 0.700923352,
+            "capture_union_s": 0.77487557,
+            "capture_without_gpu_s": 0.77487557,
+            "kernel_launch_union_s": 11.151665322,
+            "kernel_launch_without_gpu_s": 0.631226092
+          },
+          "caveats": [
+            "Graph envelopes include internal node gaps; graph coverage is an upper bound on GPU activity.",
+            "Uncovered time includes CPU work, launch gaps and instrumentation; it is not automatically recoverable.",
+            "Summed API time may overlap across threads; synchronization unions and GPU overlap are deduplicated."
+          ]
+        }
+      }
+    }
+  }
+}
