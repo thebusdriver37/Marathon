@@ -1,5 +1,6 @@
 """Protect the experiment against silent sample exclusions and bogus cutoffs."""
 import copy
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -8,6 +9,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts' / 'evals'))
 from draft_confidence_study import summarize
 from draft_runtime_study import DEPLOYED_IMAGE, ScratchWorker
+from draft_width_study import summarize as summarize_widths
 
 
 class ConfidenceSummaryTests(unittest.TestCase):
@@ -45,6 +47,22 @@ class ConfidenceSummaryTests(unittest.TestCase):
         self.rows[0]['timings']['predicted_n'] = 255
         with self.assertRaisesRegex(ValueError, 'budget'):
             summarize(self.protocol, self.rows)
+
+    def test_width_summary_keeps_regression_and_rejects_duplicates(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            protocol = dict(contexts=[8192], tasks=self.protocol['tasks'], widths=[4, 8],
+                            repeats=2, output_tokens=256)
+            rows = [{**row, 'repeat': row['block'], 'width': 8 if row['threshold'] == 0 else 4}
+                    for row in self.rows]
+            (root / 'matrix-protocol.json').write_text(json.dumps(protocol))
+            (root / 'matrix-results.json').write_text(json.dumps(rows))
+            result = summarize_widths(root)['comparisons'][0]
+            self.assertAlmostEqual(result['groups']['all']['decode_speedup_percent'], -20)
+            self.assertEqual(result['groups']['ordinary_prose']['worst_speedup_percent'], -50)
+            (root / 'matrix-results.json').write_text(json.dumps(rows + rows[:1]))
+            with self.assertRaisesRegex(ValueError, 'duplicate'):
+                summarize_widths(root)
 
 
 class ConfidenceProfileTests(unittest.TestCase):

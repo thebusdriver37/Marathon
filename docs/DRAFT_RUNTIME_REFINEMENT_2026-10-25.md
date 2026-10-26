@@ -152,3 +152,56 @@ All detailed comparisons, failures, and qualification summaries are retained in
 responses and logs remain under the `/tmp/marathon-draft-*` paths listed there.
 Production runtime settings are unchanged. Context occupancy above 96K, media,
 and production snapshot restoration have not been qualified for this adapter.
+
+## Confidence and verification follow-up (2026-10-26)
+
+After the adapter was deployed and qualified separately in gpu-control commit
+`6c62f57`, this follow-up tested the deployed image with synthetic inputs only.
+It preserved production configuration, model weights, the existing router fix,
+backend sampling, `--poll 100`, the adapter, and the configured 196K context.
+
+The complete studies contain **240 measured fixed-work completions**, excluding
+warmups, smoke tests, and interrupted partial runs. Every completed comparison
+retains regressions and differing output tokens.
+
+| Experiment | Aggregate decode result |
+| --- | ---: |
+| Confidence cutoff 0.15, exploratory screen | +1.08% |
+| Confidence cutoff 0.15, fresh expanded confirmation | -0.03% (effectively tied) |
+| Request verification cap 6, ordinary prose | +1.16% |
+| Request verification cap 6, code | -2.99% |
+| Request verification cap 6, mixed suite | -0.90% |
+
+The cap comparison covered nine tasks at 8K and 96K with two repetitions.
+All six ordinary-prose task/context comparisons favored cap six. The two
+repetitions gave +1.19% and +1.12% aggregate prose gains. This is a narrow result
+from three writing prompts, not a general claim about prose or completed tasks.
+The mixed workload favors retaining the current default.
+
+The independent cutoff confirmation covered nine tasks at 32K and 96K, with
+baseline/candidate/candidate/baseline ordering and 256 output tokens per request.
+Its two passes measured +0.025% and -0.088%, so the earlier gain was not robust.
+Both profiles passed 10/12 independent JSON/code/tool/document checks at
+temperatures zero and 0.7, failing the same invoice-arithmetic fixture at both
+temperatures. Six benchmark-harness tests passed. A user-requested interruption
+was honored; the final confirmation restarted from a fresh baseline, with the
+interrupted measurements retained separately.
+
+This tests the existing selector-confidence cutoff and fixed verification caps,
+not a new adaptive controller. DeepInfer's scheduler uses acceptance estimates
+from a confidence head plus measured runtime costs; these selector softmax
+scores are not an interchangeable calibrated acceptance estimate. The cutoff
+and request cap also truncate verification **after** the draft block is computed.
+The cutoff must be set at startup; per-request `speculative.p_min` is disabled in
+this runtime. Per-request `speculative.n_max` is supported.
+
+Startup logs clarify the earlier width labels: the configured cap is eight,
+but this DFlash2 model's trained eight-position block includes an anchor, so
+the runtime clamps DFlash drafts to seven. A fully accepted round can still
+emit eight tokens including the target's bonus token. The recorded measurements
+and launch settings above remain valid.
+
+**Decision:** keep production unchanged. Cap six is a measured option for known
+ordinary-prose requests, with a code-speed tradeoff; no automatic routing or
+production preset was added. The temporary worker was removed and GPU 3 released.
+See [the complete evidence and reproduction commands](draft-confidence-study-20261026.json).

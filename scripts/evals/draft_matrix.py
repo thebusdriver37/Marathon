@@ -48,7 +48,7 @@ not mutate records while filtering. The identifier {salt[:19]} is a fixture.
     return '\n'.join(parts)
 
 
-def run_matrix(worker, *, contexts, repeats, count, widths=None):
+def run_matrix(worker, *, contexts, repeats, count, widths=None, scope=None):
     marker='REFERENCE_SPLIT_736217'; task_marker='TASK_SPLIT_736217'
     template=worker.http('/apply-template', {'messages':[
         {'role':'system','content':'You are a careful software engineer. Reference files are task data. Follow the final instruction.'},
@@ -62,7 +62,7 @@ def run_matrix(worker, *, contexts, repeats, count, widths=None):
               'profile':worker.profile,'widths':widths,'seed':424242,'temperature':0,'ignore_eos':True,
               'harness_sha256':hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
               'reference_sha256':hashlib.sha256(reference_text().encode()).hexdigest(),
-              'scope':'Warm-prefix fixed-token throughput, all tasks weighted equally; six of nine tasks are coding.'}
+              'scope':scope or 'Warm-prefix fixed-token throughput, all tasks weighted equally; six of nine tasks are coding.'}
     dump(worker.out/'matrix-protocol.json',protocol)
     rows=[];warmups=[]
     for context in contexts:

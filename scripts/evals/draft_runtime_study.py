@@ -143,8 +143,10 @@ class ScratchWorker:
                 raise RuntimeError('Scratch server exited during startup; see server.log')
             try:
                 if self.http('/health', timeout=2).get('status') == 'ok':
+                    logs = subprocess.check_output(['docker', 'logs', self.name], stderr=subprocess.STDOUT, text=True)
+                    dump(self.out / 'speculation-startup.json', [line for line in logs.splitlines()
+                        if 'common_speculative_impl_draft_dflash:' in line or 'draft-ubatch:' in line])
                     if 'draft_ubatch' in self.profile or self.image == DEPLOYED_IMAGE:
-                        logs = subprocess.check_output(['docker', 'logs', self.name], stderr=subprocess.STDOUT, text=True)
                         marker = f"draft-ubatch: dflash microbatch {self.profile['ubatch']} -> {self.profile.get('draft_ubatch', 64)}; target unchanged"
                         if logs.count(marker) != 1:
                             raise RuntimeError('Draft microbatch override was not confirmed exactly once')
