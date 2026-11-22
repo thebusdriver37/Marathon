@@ -2,7 +2,7 @@
 
 ## In flight
 
-- **Inkling lazy cache revision (exp/inkling-cache).** 20 tool turns: zero hot writes, +44ms; 151K restart restores 98.33% at 15.03x; 155 tests pass. **Promotion hold:** live gpu-control `51741e5`/image `0f778b24` now has copy-draft, suffix-block, draft 4096 and revised 344K features absent from qualified `d9208d34`. Preserve those features and qualify a combined image against current production. No live changes. See [INKLING](docs/INKLING.md).
+- **Inkling lazy cache revision (exp/inkling-cache).** 20 tool turns: zero hot writes, +44ms; 151K restart restores 98.33% at 15.03x; 155 tests pass. **Promotion hold:** live gpu-control `51741e5`/image `0f778b24` now has copy-draft, suffix-block, draft 4096 and revised 344K features absent from qualified `d9208d34`. Preserve those features and qualify a combined image against current production. No live changes. See [INKLING](docs/INKLING.md). **Update:** combined image `0f0cc401` (speed stack + cache) qualified against live `0f778b24`; ready for owner promotion (gpu-control `inkling/cache`).
 
 - **Single-3090 decode.** Same target weights and quantization, 262K context. Goals: 200K over 100 prose / 150 code tok/s; owner asked for 50K prose >100, code >200. Baseline 50K 84.2/141.6, 200K 62.7/129.8. See Speed200.
 - **Prose acceptance.** Temp 1.0/top-p 0.95/top-k 20, C3 drafter, seven nodes. Drafter agrees with the target only ~69% at the first token on prose (1-TV, measured), so lossless tricks are capped; coupled Gumbel drafting gave no gain. [Research](docs/spec-decoding-research-20261116.md).

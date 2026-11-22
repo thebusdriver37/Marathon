@@ -157,6 +157,15 @@ the candidate compute counter is in `parity-cache/v2-sequence-prefill-progress.j
 
 ## Lazy-persistence revision benchmark
 
+**Combined candidate qualified (November 22):** gpu-control `inkling/cache` is rebased
+onto `51741e5` and image `sha256:0f0cc4011268894c909a35100ae1b436ae421d7233a2191d64fd89dd7a0ea656`
+(tag `marathon-inkling-maya:cache-combined`) keeps copy drafting, draft context 4096 and
+the 344K preset. Against live `0f778b24`: 20 hot tool turns wrote 0 bytes (+9.7 ms
+median), resume reused 98.33% at 15.4x faster TTFT, decode/prefill within 0.4% with
+identical text, copy edit 1.65x, 344K VRAM unchanged, gate 60/63 both. The hold
+below is resolved pending owner promotion; see
+`~/AI/experiments/inkling2-mini-20261121/parity-cache/COMBINED-REPORT.md`.
+
 **Promotion hold (November 22):** live gpu-control advanced independently to
 `51741e5`, image `sha256:0f778b24ff07e8ebf82682075bfa026693163d1bfab93a8a481521321a59baa9`.
 It now includes `copy-draft.patch`, `IK2_SUFFIX_BLOCK=1`, and a 4096-token draft
