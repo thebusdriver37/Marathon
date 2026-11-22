@@ -157,6 +157,16 @@ the candidate compute counter is in `parity-cache/v2-sequence-prefill-progress.j
 
 ## Lazy-persistence revision benchmark
 
+**Promotion hold (November 22):** live gpu-control advanced independently to
+`51741e5`, image `sha256:0f778b24ff07e8ebf82682075bfa026693163d1bfab93a8a481521321a59baa9`.
+It now includes `copy-draft.patch`, `IK2_SUFFIX_BLOCK=1`, and a 4096-token draft
+context (`d479239`), plus the revised 344K preset (`54a614b`). The cache image
+`d9208d345bcf...` below was qualified against the supplied `b8ab` baseline with
+16384-token draft context. **Do not promote it over current live.** Preserve the
+new live features, build a combined pinned image, and qualify it against the actual
+current production baseline before promotion. This work made no live changes.
+
+
 `scripts/evals/inkling_agentic_cache_probe.py` measures twenty actual model-generated
 `read_archive_chunk` function calls through an isolated Marathon router. Stable
 tool definitions and instructions accompany every request. Synthetic tool results
