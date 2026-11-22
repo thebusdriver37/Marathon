@@ -154,3 +154,41 @@ answer exactly at 70.5 tok/s. Speed evidence lives under
 `~/AI/experiments/inkling2-mini-20261121/parity-cache/marathon-speed/`, including
 `comparison-production-cache-v2.json` and `production/sequence-live.json`;
 the candidate compute counter is in `parity-cache/v2-sequence-prefill-progress.json`.
+
+## Lazy-persistence revision benchmark
+
+`scripts/evals/inkling_agentic_cache_probe.py` measures twenty actual model-generated
+`read_archive_chunk` function calls through an isolated Marathon router. Stable
+tool definitions and instructions accompany every request. Synthetic tool results
+grow context from about 100K to 150K; `previous_response_id` carries lineage.
+The probe validates each call's name, integer argument, and call ID before returning
+the next synthetic tool result. No private sessions or installed catalog are read.
+
+Use `prepare --corpus <synthetic.json>` once against the isolated worker's CPU
+`/tokenize` endpoint, then `run --corpus <synthetic.json> --output <new-phase-dir>
+--engine-pid <native-host-pid> --cache-dir <dedicated-cache-directory>` for each
+image. The parent benchmark controller holds GPU3's lease and owns worker lifecycle.
+At `ready-to-unload.json`, stop and restart that worker, wait for readiness, then
+write its new native host PID to `resume-now`. The probe sends the next tool-result
+continuation through its still-running router and exits. Production's restarted
+continuation supplies the cold comparator; the candidate must reuse at least 90%
+and improve first-generation latency by at least 5x. `compare --baseline <dir>
+--candidate <dir> --output <comparison.json>` reports per-turn and median overhead.
+
+Each turn records monotonic request boundaries, first visible generation-event
+latency (`ttft_s`), completion latency, engine timings, and cached tokens. Marathon
+buffers executable tool events until validation, so `first_activity_kind` identifies
+when the first event is a completed function call rather than a token delta. Do not
+label that measurement a direct native first-token timestamp. `/proc/PID/io`
+`write_bytes`, `cancelled_write_bytes`, and logical `wchar` are separate counters;
+reads never count as writes. Cache directory occupancy is recorded separately and
+must not be summed as write traffic. The controller must capture unload-time writes
+before the old PID exits; turn counters alone exclude shutdown persistence.
+
+Marathon's HTTP client already allows 3600 seconds for the broker unload request.
+The supervisor now allows at least 150 seconds for router shutdown when its pool
+shares a lease namespace with a handoff worker, exceeding the broker's 120-second
+unload timeout. This also covers starting on Qwen and later switching to Inkling.
+Other backend and child-process timeouts remain unchanged. Rollback of this grace
+is a code revert; no installed catalog change is required. The runtime's matching
+95-second container-stop, 40-second active-request wrap, and 45-second native-QUIT grace must be deployed together.
