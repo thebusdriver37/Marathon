@@ -133,6 +133,24 @@ continuation answers were identical and correct: three hidden codes and the
 integer sequence 1 through 64. Evidence:
 `~/AI/experiments/inkling2-mini-20261121/parity-cache/marathon/results.json`.
 The router subprocess was removed afterward. This proves the Marathon transport
-path; native quality/performance, disk limits, and promotion remain the runtime
+path; broader native quality, disk limits, and promotion remain the runtime
 candidate's separate qualification. The probe plus router context/accounting
 suite passes 144 tests.
+
+
+A controlled 200,980-token speed comparison produced the same correct 428-token
+JSON answer on production and v2. Live compute-only prefill measured 1,940.5 vs
+1,945.3 tok/s; decode measured 172.2 vs 173.4 tok/s. That matched-output sample
+showed no compute-throughput regression. Persistence still has a first-use cost:
+TTFT increased 103.895 -> 105.894 seconds (1.9%), and full response completion
+increased 106.381 -> 113.364 seconds (6.6%) because completion waits for disk
+persistence. The API's prefill timing includes state staging, unlike the live
+compute-only counter. This is a small paired measurement, not a zero-overhead claim.
+
+A separate 512-token prose pair measured 74.1 vs 70.4 tok/s but generated different
+text, so it cannot isolate a runtime speed change. Restoring v2's prose reused all
+200,979 tokens, reached first token in 3.228 seconds, and reproduced its cold
+answer exactly at 70.5 tok/s. Speed evidence lives under
+`~/AI/experiments/inkling2-mini-20261121/parity-cache/marathon-speed/`, including
+`comparison-production-cache-v2.json` and `production/sequence-live.json`;
+the candidate compute counter is in `parity-cache/v2-sequence-prefill-progress.json`.
