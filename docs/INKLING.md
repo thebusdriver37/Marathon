@@ -203,41 +203,42 @@ longer supervisor grace therefore applies only to managed shared-pool lifecycles
 ### Final lazy revision measurements
 
 The final pinned image (including protection against eviction of an incoming
-conversation during a full-store switch) passed a fresh 20-turn run on the isolated GPU3 worker with
+conversation during a full-store switch and selective re-save if its backing
+snapshot is later evicted) passed a fresh 20-turn run on the isolated GPU3 worker with
 stable tools and real function-call/tool-result lineage. All twenty calls and the
 post-restart twenty-first call had the correct function and index. Context grew
 from 100,726 to 148,826 tokens, then to 151,357 on the resumed continuation.
 
 | Measurement | Production | Final lazy candidate |
 | --- | ---: | ---: |
-| First request completion | 43.380 s | 43.405 s |
-| Hot-turn median completion | 1.863 s | 1.892 s |
+| First request completion | 43.380 s | 43.473 s |
+| Hot-turn median completion | 1.863 s | 1.902 s |
 | Kernel disk writes across 20 turns | 0 bytes | 0 bytes |
 | Snapshots before unload | 0 | 0 |
-| Next turn after worker restart | 72.621 s cold | 4.807 s restored |
+| Next turn after worker restart | 72.621 s cold | 4.833 s restored |
 | Tokens reused after restart | 0 | 148,826 / 151,357 (98.33%) |
 
-Median **paired per-turn** overhead was 44.6 ms for first generation activity
-and 44.7 ms for completion; first-use overhead was 24.8 ms (0.06%). The difference between the
+Median **paired per-turn** overhead was 43.7 ms for first generation activity
+and 43.9 ms for completion; first-use overhead was 92.8 ms (0.21%). The difference between the
 two column medians is a different statistic. Hot overhead is small, not literally
 zero. Function-call events are buffered for validation, as explained above.
 
-The controller's actual Docker SIGTERM unload exited cleanly in 9.597 seconds and
+The controller's actual Docker SIGTERM unload exited cleanly in 9.506 seconds and
 created exactly one 2,611,378,536-byte snapshot. Native kernel `write_bytes` grew by
 2,611,380,224 bytes during unload and by zero during all twenty turns and resume.
 Reads were excluded. Snapshot writes occur **at unload**, not at request completion.
-The restarted continuation was 15.11x faster than its production cold comparator.
+The restarted continuation was 15.03x faster than its production cold comparator.
 No snapshots were rewritten during that continuation. This replaces the initial
 eager revision's per-request staging and persistence costs.
 
 Evidence: `~/AI/experiments/inkling2-mini-20261121/parity-cache/lazy/agentic/`, with
-`production/results.json`, `lazy-final-pinned/results.json`, `pinned-unload.json`, and
-`comparison-final-pinned.json`. The isolated router was removed after completion. The
+`production/results.json`, `lazy-qualified/results.json`, `qualified-unload.json`, and
+`comparison-qualified.json`. The isolated router was removed after completion. The
 shared-pool shutdown, twenty-turn protocol/write accounting, cache probe, router
 context/accounting, and pool ownership suites pass 155 tests. Production settings
 were untouched; promotion and rollback remain in the gpu-control runtime worktree.
 
-Qualification image: `sha256:ffc2166d3002641b8c300fc31674c71c3051087cc959d8985d4dfb15f6270ae2`.
-The native binary revision is identified by SHA256 prefix `e006d499`; gpu-control
+Qualification image: `sha256:d9208d345bcf1632a334cdb91a0d5aa849e60d39fefdff1dc76841da08c92f86`.
+The native binary revision is identified by SHA256 prefix `c88e6fcc`; gpu-control
 records its complete hash and reproducible patch. Earlier lazy runs remain as
 historical evidence, but the figures above use this final pinned image.

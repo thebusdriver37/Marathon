@@ -2,7 +2,7 @@
 
 ## In flight
 
-- **Inkling lazy cache revision (exp/inkling-cache).** 20 real tool turns, 100K to 149K: zero hot writes, +45ms paired median latency. Graceful unload 9.597s writes one 2.611GB snapshot; next 151K turn restores 98.33%, 72.621 -> 4.807s (15.11x). Shared-pool shutdown grace fixed; 155 tests pass. Production untouched; promotion in gpu-control `inkling/cache`. See [INKLING](docs/INKLING.md).
+- **Inkling lazy cache revision (exp/inkling-cache).** 20 real tool turns, 100K to 149K: zero hot writes, +44ms paired median latency. Graceful unload 9.506s writes one 2.611GB snapshot; next 151K turn restores 98.33%, 72.621 -> 4.833s (15.03x). Shared-pool shutdown grace fixed; 155 tests pass. Production untouched; promotion in gpu-control `inkling/cache`. See [INKLING](docs/INKLING.md).
 
 - **Single-3090 decode.** Same target weights and quantization, 262K context. Goals: 200K over 100 prose / 150 code tok/s; owner asked for 50K prose >100, code >200. Baseline 50K 84.2/141.6, 200K 62.7/129.8. See Speed200.
 - **Prose acceptance.** Temp 1.0/top-p 0.95/top-k 20, C3 drafter, seven nodes. Drafter agrees with the target only ~69% at the first token on prose (1-TV, measured), so lossless tricks are capped; coupled Gumbel drafting gave no gain. [Research](docs/spec-decoding-research-20261116.md).
