@@ -122,3 +122,17 @@ The test `tests/test_inkling_cache_probe.py` checks these protocol guarantees wi
 a synthetic backend; native cache correctness and performance require live GPU
 measurements. Runtime deployment and rollback belong to gpu-control; no Marathon
 production code or catalog migration is required.
+
+
+The isolated real Marathon probe on November 22 passed against the v2 native
+candidate after its worker was stopped and restarted. The 111,122-token synthetic
+request fell from 49.887 seconds to first token to 1.853 seconds (26.9x), restoring
+all 111,122 tokens. Its `previous_response_id` continuation reused 111,293 of
+111,305 tokens and reached first token in 1.627 seconds. Cold, restored, and
+continuation answers were identical and correct: three hidden codes and the
+integer sequence 1 through 64. Evidence:
+`~/AI/experiments/inkling2-mini-20261121/parity-cache/marathon/results.json`.
+The router subprocess was removed afterward. This proves the Marathon transport
+path; native quality/performance, disk limits, and promotion remain the runtime
+candidate's separate qualification. The probe plus router context/accounting
+suite passes 144 tests.
