@@ -88,3 +88,37 @@ To roll back, wait until all affected workers and leases are idle, then restore
 `go-live/catalog.before.toml` to the machine catalog. Qwen stays selected throughout.
 Do not restart an active broker worker or delete shared lease files. The packaged
 runtime README records code rollback separately; preserve unrelated local edits.
+
+
+## Durable cache candidate (exp/inkling-cache)
+
+The native cache candidate lives in gpu-control branch `inkling/cache`. It restores
+matching token prefixes inside the Maya engine. Marathon continues sending full
+Responses history with `supports_slots = false`; do not enable Qwen slot APIs or
+change the model catalog for this candidate. The Responses usage already carries
+`input_tokens_details.cached_tokens`, and the runtime's timing wrapper carries
+`timings.cache_n`. Marathon preserves both and counts only `prompt_n` as newly
+prefilled tokens. Router lineage reconstructs full history from a known
+`previous_response_id`; a new client can replay its full conversation directly.
+
+Run the isolated probe from this checkout, against the candidate worker whose
+GPU lease is held by the benchmark controller:
+
+```sh
+PYTHONPATH=. python3 scripts/evals/inkling_cache_probe.py \
+  --upstream http://127.0.0.1:18393 \
+  --output /home/deforest/AI/experiments/inkling2-mini-20261121/parity-cache/marathon \
+  --prompt-file /path/to/synthetic-benchmark.txt
+```
+
+The output directory must be new. After `cold-done.json` appears, the controller
+stops and restarts its own candidate worker, waits for readiness, then creates
+`resume-now` in that output directory. The probe records a full replay and a
+lineage continuation in `results.json`, including TTFT, engine timings, usage,
+and generated answers. It creates its own temporary catalog, authenticated router,
+and state directory; it never reads the installed catalog or private sessions,
+and never starts or stops GPU workers. Stop the probe to remove its router.
+The test `tests/test_inkling_cache_probe.py` checks these protocol guarantees with
+a synthetic backend; native cache correctness and performance require live GPU
+measurements. Runtime deployment and rollback belong to gpu-control; no Marathon
+production code or catalog migration is required.

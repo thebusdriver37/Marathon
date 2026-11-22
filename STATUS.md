@@ -2,6 +2,8 @@
 
 ## In flight
 
+- **Inkling durable cache candidate (exp/inkling-cache).** Native implementation in gpu-control `inkling/cache`; isolated real-router replay/lineage probe and regression coverage added here. Router already preserves cached-token usage and replays full history, so no catalog or production router change is required. Live restart measurements pending parent validation. See [INKLING](docs/INKLING.md).
+
 - **Single-3090 decode.** Same target weights and quantization, 262K context. Goals: 200K over 100 prose / 150 code tok/s; owner asked for 50K prose >100, code >200. Baseline 50K 84.2/141.6, 200K 62.7/129.8. See Speed200.
 - **Prose acceptance.** Temp 1.0/top-p 0.95/top-k 20, C3 drafter, seven nodes. Drafter agrees with the target only ~69% at the first token on prose (1-TV, measured), so lossless tricks are capped; coupled Gumbel drafting gave no gain. [Research](docs/spec-decoding-research-20261116.md).
 
