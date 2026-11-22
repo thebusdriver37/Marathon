@@ -282,6 +282,20 @@ def compare(a):
                'restored_resume_ttft_s': resumed['ttft_s'],
                'resume_speedup': old['resumed']['ttft_s'] / resumed['ttft_s'],
                'resume_reuse_fraction': resumed['cached_tokens'] / resumed['input_tokens']}
+    summary['first_use_ttft_delta_s'] = rows[0]['ttft_s_delta']
+    summary['first_use_completion_delta_s'] = rows[0]['wall_s_delta']
+    summary['candidate_resumed_io'] = resumed.get('io_delta')
+    disk = resumed.get('disk_after') or {}
+    snapshots = [value for name, value in disk.get('files', {}).items() if name.endswith('.ikc')]
+    summary['snapshot_count_after_resume'] = len(snapshots)
+    summary['snapshot_bytes_after_resume'] = sum(value['bytes'] for value in snapshots)
+    if getattr(a, 'unload_json', None):
+        unload = json.loads(a.unload_json.read_text())
+        summary['unload'] = {key: unload[key] for key in ('elapsed_s', 'returncode', 'write_bytes_delta')}
+        if summary['candidate_io_hot'] is not None and summary['candidate_resumed_io'] is not None:
+            summary['candidate_measured_write_bytes'] = (
+                summary['candidate_io_hot']['write_bytes'] + unload['write_bytes_delta']
+                + summary['candidate_resumed_io']['write_bytes'])
     a.output.write_text(json.dumps(summary, indent=2))
     print(json.dumps({k:v for k,v in summary.items() if k != 'turns'}, indent=2))
 
@@ -305,6 +319,7 @@ def main():
     c.add_argument('--baseline', required=True, type=Path)
     c.add_argument('--candidate', required=True, type=Path)
     c.add_argument('--output', required=True, type=Path)
+    c.add_argument('--unload-json', type=Path, help='Controller measurement of actual unload write_bytes')
     a = p.parse_args()
     if hasattr(a, 'upstream') and not a.upstream.startswith('http://127.0.0.1:'):
         p.error('Use an isolated loopback worker')

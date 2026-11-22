@@ -1,4 +1,5 @@
 """Shared-card router exit must let native cache persistence finish."""
+import asyncio
 from dataclasses import replace
 import os
 import signal
@@ -23,6 +24,19 @@ class PoolShutdownGraceTests(unittest.TestCase):
         self.assertEqual(runtime._router_shutdown_timeout(other, (qwen, inkling), 20), 20)
         self.assertEqual(runtime._router_shutdown_timeout(qwen, (qwen,), 20), 20)
         self.assertEqual(runtime._router_shutdown_timeout(replace(qwen, kind='local'), (inkling,), 20), 20)
+
+    def test_non_pool_router_does_not_acquire_a_pool_on_model_change(self):
+        from test_router_context import router_module
+        state = object.__new__(router_module.RouterState)
+        state.pool_backend = None
+        state._acquire_pool_worker = mock.AsyncMock()
+        state.resolve_model = mock.Mock()
+        async def switch():
+            async with state.pool_request("inkling-2-mini"):
+                pass
+        asyncio.run(switch())
+        state._acquire_pool_worker.assert_not_awaited()
+        state.resolve_model.assert_not_called()
 
     def test_long_unload_finishes_without_killing_router(self):
         for name, expected_forced in [('router', False), ('llama', True)]:

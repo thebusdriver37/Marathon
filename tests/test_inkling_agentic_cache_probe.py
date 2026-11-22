@@ -86,6 +86,17 @@ class AgenticProbeTests(unittest.IsolatedAsyncioTestCase):
             full = json.loads((out / 'resume-full-request.json').read_text())
             self.assertNotIn('previous_response_id', full)
             self.assertEqual(len([x for x in full['input'] if x.get('type') == 'function_call']), 20)
+            unload = root / 'unload.json'
+            unload.write_text(json.dumps({'elapsed_s': 9, 'returncode': 0, 'write_bytes_delta': 4096,
+                                          'read_bytes': 999999999}))
+            comparison = root / 'comparison.json'
+            probe.compare(SimpleNamespace(baseline=out, candidate=out, output=comparison, unload_json=unload))
+            summary = json.loads(comparison.read_text())
+            self.assertEqual(summary['unload']['write_bytes_delta'], 4096)
+            self.assertNotIn('read_bytes', summary['unload'])
+            self.assertEqual(summary['first_use_completion_delta_s'], 0)
+            self.assertNotIn('candidate_measured_write_bytes', summary)  # Missing PID counters stay unknown.
+
 
     def test_io_only_counts_writes_and_occupancy_is_separate(self):
         raw = 'rchar: 1000\nwchar: 500\nsyscr: 4\nsyscw: 5\nread_bytes: 999999\nwrite_bytes: 4096\ncancelled_write_bytes: 0\n'

@@ -90,7 +90,7 @@ Do not restart an active broker worker or delete shared lease files. The package
 runtime README records code rollback separately; preserve unrelated local edits.
 
 
-## Durable cache candidate (exp/inkling-cache)
+## Initial eager-cache candidate (superseded by lazy revision)
 
 The native cache candidate lives in gpu-control branch `inkling/cache`. It restores
 matching token prefixes inside the Maya engine. Marathon continues sending full
@@ -173,7 +173,7 @@ write its new native host PID to `resume-now`. The probe sends the next tool-res
 continuation through its still-running router and exits. Production's restarted
 continuation supplies the cold comparator; the candidate must reuse at least 90%
 and improve first-generation latency by at least 5x. `compare --baseline <dir>
---candidate <dir> --output <comparison.json>` reports per-turn and median overhead.
+--candidate <dir> --output <comparison.json> --unload-json <controller-measurement.json>` reports per-turn and median overhead.
 
 Each turn records monotonic request boundaries, first visible generation-event
 latency (`ttft_s`), completion latency, engine timings, and cached tokens. Marathon
@@ -192,3 +192,46 @@ unload timeout. This also covers starting on Qwen and later switching to Inkling
 Other backend and child-process timeouts remain unchanged. Rollback of this grace
 is a code revert; no installed catalog change is required. The runtime's matching
 95-second container-stop, 40-second active-request wrap, and 45-second native-QUIT grace must be deployed together.
+
+A router started without a managed pool cannot acquire one merely by changing
+model ID: its pool membership and lease namespace are established at startup.
+It can forward an externally configured route, but owns no worker lease and does
+not unload that worker on exit. The broker's TTL then controls persistence. The
+longer supervisor grace therefore applies only to managed shared-pool lifecycles.
+
+
+### Final lazy revision measurements
+
+The final wrapper passed a fresh 20-turn run on the isolated GPU3 worker with
+stable tools and real function-call/tool-result lineage. All twenty calls and the
+post-restart twenty-first call had the correct function and index. Context grew
+from 100,726 to 148,826 tokens, then to 151,357 on the resumed continuation.
+
+| Measurement | Production | Final lazy candidate |
+| --- | ---: | ---: |
+| First request completion | 43.380 s | 43.460 s |
+| Hot-turn median completion | 1.863 s | 1.894 s |
+| Kernel disk writes across 20 turns | 0 bytes | 0 bytes |
+| Snapshots before unload | 0 | 0 |
+| Next turn after worker restart | 72.621 s cold | 4.883 s restored |
+| Tokens reused after restart | 0 | 148,826 / 151,357 (98.33%) |
+
+Median **paired per-turn** overhead was 46.6 ms for both first generation activity
+and completion; first-use overhead was 79.6 ms (0.18%). The difference between the
+two column medians is a different statistic. Hot overhead is small, not literally
+zero. Function-call events are buffered for validation, as explained above.
+
+The controller's actual Docker SIGTERM unload exited cleanly in 9.404 seconds and
+created exactly one 2,611,378,536-byte snapshot. Native kernel `write_bytes` grew by
+2,611,380,224 bytes during unload and by zero during all twenty turns and resume.
+Reads were excluded. Snapshot writes occur **at unload**, not at request completion.
+The restarted continuation was 14.87x faster than its production cold comparator.
+No snapshots were rewritten during that continuation. This replaces the initial
+eager revision's per-request staging and persistence costs.
+
+Evidence: `~/AI/experiments/inkling2-mini-20261121/parity-cache/lazy/agentic/`, with
+`production/results.json`, `lazy-final/results.json`, `final-unload.json`, and
+`comparison-final.json`. The isolated router was removed after completion. The
+shared-pool shutdown, twenty-turn protocol/write accounting, cache probe, router
+context/accounting, and pool ownership suites pass 155 tests. Production settings
+were untouched; promotion and rollback remain in the gpu-control runtime worktree.
