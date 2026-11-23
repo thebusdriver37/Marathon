@@ -107,12 +107,12 @@ temperature = 1.0
 
 [[families.profiles]]
 id = "maya-344k"
-display_name = "Maya 344K"
-description = "Large context on the same shared cards; 512-token prefill chunks. Text only."
+display_name = "Maya 364K"
+description = "Large context on the same shared cards; 2048-token prefill chunks, exact KV. Text only."
 backend = "inkling-maya-large"
-context = 344064
-batch = 512
-ubatch = 512
+context = 364544
+batch = 2048
+ubatch = 2048
 confidence = "large-context agentic evaluation passed"
 frontends = ["codex"]
 temperature = 1.0

@@ -29,7 +29,7 @@ class InklingTests(unittest.TestCase):
         self.assertEqual(renamed.id, family.id)
         self.assertEqual(family.reasoning_transport, 'responses')
         self.assertEqual(family.default_profile, 'maya-262k')
-        self.assertEqual([(p.context, p.ubatch) for p in family.profiles], [(262144, 2048), (344064, 512)])
+        self.assertEqual([(p.context, p.ubatch) for p in family.profiles], [(262144, 2048), (364544, 2048)])
         self.assertTrue(all(p.tool_thinking_budget is None for p in family.profiles))
         self.assertTrue(catalog._model_sidecar(Path('dspark-Inkling-2-Mini-Q8_0.gguf')))
 
