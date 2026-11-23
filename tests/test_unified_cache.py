@@ -67,9 +67,10 @@ def maya_state(replies, **attributes):
 
 class CapabilityTests(unittest.TestCase):
     def test_llamacpp_slot_flag_keeps_its_meaning(self):
-        self.assertIs(profile(supports_slots=True).cache, cache.LLAMACPP_SLOTS)
+        self.assertIs(profile(supports_slots=True, cache_backend="llamacpp").cache, cache.LLAMACPP_SLOTS)
         self.assertIs(profile(supports_slots=True, cache_backend="engine").cache, cache.LLAMACPP_SLOTS)
         self.assertIs(profile().cache, cache.MAYA_PREFIX)
+        self.assertIs(profile(supports_slots=True).cache, cache.MAYA_PREFIX)
         self.assertIs(profile(cache_backend="engine").cache, cache.ENGINE_PREFIX)
         default = router.ModelProfile(
             slug="x", alias="x", display_name="x", description="x", model_paths=(),
@@ -84,6 +85,20 @@ class CapabilityTests(unittest.TestCase):
         self.assertIsInstance(cache.adapter_for(caps), cache.LlamaCppSlotAdapter)
         self.assertIsInstance(cache.adapter_for(cache.MAYA_PREFIX), cache.MayaPrefixAdapter)
         self.assertFalse(cache.ENGINE_PREFIX.explicit_save or cache.ENGINE_PREFIX.starter_prefill)
+
+    def test_a_maya_catalog_model_takes_the_slot_path(self):
+        base = ('[[external_models]]\nid = "inkling-2-mini"\nmodel = "inkling-2-mini"\n'
+                'base_url = "http://127.0.0.1:9292/v1"\ncontext = 262144\n')
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "catalog.toml"
+            for line, slots in (('cache_backend = "maya"\n', True), ("", False)):
+                path.write_text(base + line)
+                with mock.patch.dict(router.os.environ, {"MARATHON_USER_CATALOG": str(path)}, clear=True):
+                    prof = router._external_model_profiles()["inkling-2-mini"]
+                self.assertEqual(prof.supports_slots, slots)
+        self.assertTrue(cache.MAYA_PREFIX.slot_files and cache.MAYA_PREFIX.prefills_responses)
+        self.assertFalse(cache.MAYA_PREFIX.slot_request_fields)
+        self.assertTrue(cache.LLAMACPP_SLOTS.slot_request_fields)
 
     def test_catalog_cache_backend_is_validated(self):
         base = ('[[external_models]]\nid = "inkling-2-mini"\nmodel = "inkling-2-mini"\n'
@@ -130,77 +145,86 @@ class StarterBodyTests(unittest.TestCase):
             {"type": "message", "role": "assistant", "content": []}]))
 
 
+def slot_state(replies, folder, **attributes):
+    """A router with a Maya slot profile, its slot folder and checkpoint store."""
+    state = maya_state(replies, **attributes)
+    state.slot_id = 0
+    state.slot_save_root = Path(folder)
+    state.slot_checkpoint_store = router.RollingCheckpointStore(
+        Path(folder), Path(folder), max_count=4, max_bytes=1 << 30, ttl_seconds=3600)
+    state.slot_snapshot_max_count = 4
+    state.slot_snapshot_max_bytes = 1 << 30
+    return state
+
+
 class MayaAdapterTests(unittest.TestCase):
-    def test_starter_built_then_restored(self):
-        replies = {"/cache/prefill": lambda payload: {
-            "n_tokens": 10437, "n_cached": 0, "prompt_ms": 4096.6,
-            "save": {"status": "saved", "saved_bytes": 293127988}}}
-        state = maya_state(replies)
-        built = asyncio.run(state.prepare_engine_starter(profile(), request()))
-        self.assertEqual((built["status"], built["mode"]), ("built", "build-starter-cache"))
-        self.assertEqual((built["starter_tokens"], built["saved_bytes"]), (10437, 293127988))
-        method, path, payload = state._request_json.calls[0]
-        self.assertEqual((method, path, payload["save"]), ("POST", "/cache/prefill", True))
-        self.assertEqual(len(payload["requests"]), 2)
-        replies["/cache/prefill"] = {"n_tokens": 10437, "n_cached": 10437, "prompt_ms": 0.0,
-                                     "save": {"status": "clean"}}
-        restored = asyncio.run(state.prepare_engine_starter(profile(), request()))
-        self.assertEqual((restored["status"], restored["saved_bytes"]), ("restored", 0))
+    """Maya's mechanics behind Qwen's slot calls."""
 
-    def test_a_stored_starter_is_not_saved_again(self):
-        replies = {"/cache/prefill": lambda payload: {
-            "n_tokens": 14522, "n_cached": 0, "prompt_ms": 5601.8,
-            "save": {"status": "saved", "saved_bytes": 360072968} if payload["save"] else {}}}
-        state = maya_state(replies)
-        asyncio.run(state.prepare_engine_starter(profile(), request()))
-        # A shorter hot prefix (a warmup's starter) shadows the stored one: extended, not rewritten.
-        replies["/cache/prefill"] = {"n_tokens": 14522, "n_cached": 12563, "prompt_ms": 1296.8}
-        again = asyncio.run(state.prepare_engine_starter(profile(), request()))
-        self.assertEqual([call[2]["save"] for call in state._request_json.calls], [True, False])
-        self.assertEqual((again["status"], again["saved_bytes"]), ("built", 0))
+    def test_save_keeps_the_saved_prompt_ids_as_the_slot_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            state = slot_state({"/slots/0?action=save": {
+                "status": "saved", "n_saved": 3, "n_written": 4096, "tokens": [7, 8, 9]}}, folder)
+            result = asyncio.run(state.save_slot(profile(supports_slots=True), "conversation__a.pending.bin"))
+            self.assertNotIn("tokens", result)
+            self.assertEqual(state._request_json.calls[0][2], {"filename": "conversation__a.pending.bin"})
+            path = Path(folder) / "inkling" / "conversation__a.pending.bin"
+            self.assertEqual(cache.read_maya_slot_file(path), [7, 8, 9])
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
-    def test_starter_needs_a_reserved_pool_worker_and_never_raises(self):
-        state = maya_state({}, pool_slugs={"inkling"}, pool_model=None)
-        self.assertEqual(asyncio.run(state.prepare_engine_starter(profile(), request()))["status"], "skipped")
-        state = maya_state({"/cache/prefill": lambda _p: (_ for _ in ()).throw(RuntimeError("down"))})
-        result = asyncio.run(state.prepare_engine_starter(profile(), request()))
-        self.assertEqual((result["status"], result["mode"]), ("error", "starter-cache-fallback"))
-        self.assertEqual(
-            asyncio.run(maya_state({}).prepare_engine_starter(profile(cache_backend="engine"), request()))["status"],
-            "skipped")
+    def test_restore_hands_the_slot_file_ids_back(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cache.write_maya_slot_file(Path(folder) / "inkling" / "starter__x.bin", [7, 8, 9])
+            state = slot_state({"/slots/0?action=restore": {"status": "restored", "n_restored": 3}}, folder)
+            asyncio.run(state.restore_slot(profile(supports_slots=True), "starter__x.bin"))
+            self.assertEqual(state._request_json.calls[0][2], {"filename": "starter__x.bin", "tokens": [7, 8, 9]})
 
-    def candidate(self, response_id="resp-1"):
-        return router.ConversationCheckpointCandidate(
-            profile_slug="inkling", profile_alias="inkling", prompt_cache_key="conversation-a",
-            response_id=response_id, scaffold_fingerprint="fp", context_tokens=150000,
-            post_compaction=False, checkpoint_request=None)
+    def test_a_failed_save_or_restore_raises_like_llamacpp(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for reply in ({"status": "saved"}, {"status": "empty", "n_saved": 0}):
+                state = slot_state({"/slots/0?action=save": reply}, folder)
+                with self.assertRaises(RuntimeError):
+                    asyncio.run(state.save_slot(profile(supports_slots=True), "f.bin"))
+            state = slot_state({"/slots/0?action=restore": {"status": "restored"}}, folder)
+            with self.assertRaises(RuntimeError):                  # no slot file
+                asyncio.run(state.restore_slot(profile(supports_slots=True), "missing.bin"))
+            (Path(folder) / "inkling").mkdir(exist_ok=True)
+            (Path(folder) / "inkling" / "bad.bin").write_text("{}")
+            with self.assertRaises(RuntimeError):
+                asyncio.run(state.restore_slot(profile(supports_slots=True), "bad.bin"))
 
-    def test_idle_checkpoint_saves_through_the_engine(self):
-        state = maya_state({"/slots/0?action=save": {
-            "status": "saved", "n_saved": 149000, "n_written": 2611378536}},
-            last_response_by_model={"inkling": "resp-1"}, slot_snapshot_min_token_growth=4096)
-        result = asyncio.run(state._save_engine_checkpoint_locked(profile(), self.candidate()))
-        self.assertEqual((result["status"], result["size_bytes"]), ("saved", 2611378536))
-        # Same growth rule as llama.cpp: a small append is not rewritten at idle ...
-        skipped = asyncio.run(state._save_engine_checkpoint_locked(profile(), self.candidate()))
-        self.assertEqual(skipped["reason"], "conversation has not grown enough since the last checkpoint")
-        self.assertEqual(len(state._request_json.calls), 1)
-        # ... but a forced flush (before unload) asks the engine, which writes nothing when clean.
-        state._request_json.replies["/slots/0?action=save"] = {"status": "clean", "n_saved": 149000, "n_written": 0}
-        clean = asyncio.run(state._save_engine_checkpoint_locked(profile(), self.candidate(), force=True))
-        self.assertEqual((clean["status"], clean["size_bytes"]), ("skipped", 0))
+    def test_starter_prefills_responses_bodies_then_saves_a_slot_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            replies = {"/slots/0?action=erase": {"n_erased": 0},
+                       "/cache/prefill": {"n_tokens": 14522, "n_cached": 0, "prompt_ms": 5601.8},
+                       "/slots/0?action=save": {"status": "saved", "n_saved": 14522, "tokens": [1] * 14522}}
+            state = slot_state(replies, folder)
+            built = asyncio.run(state.prepare_starter_cache(profile(supports_slots=True), request()))
+            self.assertEqual((built["status"], built["mode"]), ("built", "build-starter-cache"))
+            paths = [call[1] for call in state._request_json.calls]
+            self.assertEqual(paths, ["/slots/0?action=erase", "/cache/prefill", "/slots/0?action=save"])
+            prefill = state._request_json.calls[1][2]
+            self.assertEqual(prefill["save"], False)
+            self.assertEqual(prefill["requests"], router._starter_responses_bodies(request()))
+            # The next session restores that slot file, like Qwen's.
+            replies["/slots/0?action=restore"] = {"status": "restored", "n_restored": 14522}
+            again = asyncio.run(state.prepare_starter_cache(profile(supports_slots=True), request()))
+            self.assertEqual((again["status"], again["mode"]), ("restored", "restore-starter-cache"))
+            self.assertEqual(state._request_json.calls[-1][2]["tokens"], [1] * 14522)
 
-    def test_idle_checkpoint_skips_an_advanced_conversation(self):
-        state = maya_state({}, last_response_by_model={"inkling": "resp-2"})
-        result = asyncio.run(state._save_engine_checkpoint_locked(profile(), self.candidate("resp-1")))
-        self.assertEqual(result["status"], "skipped")
-        self.assertEqual(state._request_json.calls, [])
+    def test_checkpoint_boundary_prefills_the_conversation_plus_a_sentinel(self):
+        with tempfile.TemporaryDirectory() as folder:
+            state = slot_state({"/cache/prefill": {"n_tokens": 120000, "n_cached": 119000}}, folder)
+            conversation = request(input=request()["input"] + [
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "OK"}]}])
+            result = asyncio.run(state._prefill_conversation_checkpoint_boundary(
+                profile(supports_slots=True), conversation))
+            self.assertEqual((result["context_tokens"], result["conversation_item_count"]), (120000, 3))
+            bodies = state._request_json.calls[0][2]["requests"]
+            self.assertEqual([body["input"][:3] for body in bodies], [conversation["input"]] * 2)
+            self.assertNotEqual(bodies[0]["input"][3], bodies[1]["input"][3])
 
-    def test_engine_save_failure_is_an_error(self):
-        state = maya_state({"/slots/0?action=save": {"status": "failed"}},
-                           last_response_by_model={"inkling": "resp-1"})
-        with self.assertRaises(RuntimeError):
-            asyncio.run(state._save_engine_checkpoint_locked(profile(), self.candidate()))
+    def test_generation_requests_carry_no_llamacpp_slot_fields(self):
+        self.assertFalse(profile(supports_slots=True).cache.slot_request_fields)
 
     def test_checkpoint_scheduling_follows_the_adapter(self):
         state = maya_state({})
@@ -219,7 +243,7 @@ if __name__ == "__main__":
 
 
 class WarmupTests(unittest.TestCase):
-    """A warmup loads the worker for every model without slots; maya also warms its starter."""
+    """A Maya warmup takes Qwen's: its conversation checkpoint first, else the starter."""
 
     def state(self, starter_enabled=True):
         state = object.__new__(router.RouterState)
@@ -228,7 +252,7 @@ class WarmupTests(unittest.TestCase):
         state.live_slot_by_model = {}
         state.starter_prewarm_tasks = {}
         state.ensure_model_async = mock.AsyncMock()
-        state._schedule_engine_starter_prewarm = mock.Mock(return_value={"status": "scheduled"})
+        state._prewarm_starter_cache = mock.AsyncMock()
         state.telemetry = mock.Mock()
         return state
 
@@ -241,52 +265,14 @@ class WarmupTests(unittest.TestCase):
             return result
         return asyncio.run(go())
 
-    def test_maya_warmup_schedules_the_engine_starter(self):
+    def test_maya_warmup_takes_the_slot_prewarm(self):
         state = self.state()
-        self.assertEqual(self.run_warmup(state, profile()), {"status": "scheduled"})
-        state._schedule_engine_starter_prewarm.assert_called_once()
-        state.ensure_model_async.assert_not_awaited()
+        self.assertEqual(self.run_warmup(state, profile(supports_slots=True)), {"status": "scheduled"})
+        state._prewarm_starter_cache.assert_awaited_once()
 
-    def test_without_starter_or_cache_backend_the_warmup_still_loads_the_worker(self):
-        for prof, enabled in ((profile(cache_backend="engine"), True), (profile(), False)):
-            state = self.state(enabled)
-            self.assertEqual(self.run_warmup(state, prof), {"status": "scheduled", "kind": "model-load"})
-            state._schedule_engine_starter_prewarm.assert_not_called()
-            state.ensure_model_async.assert_awaited_once_with(prof.slug)
-
-
-class WarmupStarterContextTests(unittest.TestCase):
-    """A warmup builds the same starter the first real turn will use."""
-
-    ENV = {"type": "message", "role": "user", "content": [{
-        "type": "input_text",
-        "text": '<marathon_context role="developer">\nsynthetic environment\n</marathon_context>'}]}
-
-    def prefill_inputs(self, state):
-        return [call[2]["requests"][0]["input"] for call in state._request_json.calls]
-
-    def reply(self):
-        return {"/cache/prefill": lambda payload: {"n_tokens": 100, "n_cached": 0, "prompt_ms": 1.0,
-                                                   "save": {"status": "saved", "saved_bytes": 1}}}
-
-    def test_warmup_uses_the_remembered_first_turn_context_across_routers(self):
-        with tempfile.TemporaryDirectory() as folder:
-            real = request(input=[CONTEXT, self.ENV, request()["input"][1]])
-            warm = request(input=[CONTEXT], generate=False)
-            first = maya_state(self.reply(), state_dir=Path(folder))
-            asyncio.run(first.prepare_engine_starter(profile(), real))
-            later = maya_state(self.reply(), state_dir=Path(folder))
-            asyncio.run(later.prepare_engine_starter(profile(), warm, warmup=True))
-            self.assertEqual(self.prefill_inputs(later)[0][:2], [CONTEXT, self.ENV])
-            self.assertEqual(self.prefill_inputs(first)[0][:2], self.prefill_inputs(later)[0][:2])
-
-    def test_unrelated_or_unknown_scaffold_keeps_the_warmup_context(self):
-        with tempfile.TemporaryDirectory() as folder:
-            state = maya_state(self.reply(), state_dir=Path(folder))
-            asyncio.run(state.prepare_engine_starter(profile(), request(input=[CONTEXT], generate=False), warmup=True))
-            asyncio.run(state.prepare_engine_starter(profile(), request(input=[CONTEXT, self.ENV, request()["input"][1]])))
-            asyncio.run(state.prepare_engine_starter(
-                profile(), request(input=[CONTEXT], instructions="other policy", generate=False), warmup=True))
-            inputs = self.prefill_inputs(state)
-            self.assertEqual(len(inputs[0]), 2)       # warmup alone: its own context + sentinel
-            self.assertEqual(len(inputs[2]), 2)       # different scaffold: not substituted
+    def test_without_a_cache_api_the_warmup_still_loads_the_worker(self):
+        state = self.state()
+        prof = profile(cache_backend="engine")
+        self.assertEqual(self.run_warmup(state, prof), {"status": "scheduled", "kind": "model-load"})
+        state._prewarm_starter_cache.assert_not_awaited()
+        state.ensure_model_async.assert_awaited_once_with(prof.slug)

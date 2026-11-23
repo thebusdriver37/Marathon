@@ -678,30 +678,67 @@ def _leading_context_items(request: dict[str, Any]) -> list[dict[str, Any]]:
     return initial
 
 
-def _starter_responses_bodies(request: dict[str, Any]) -> list[dict[str, Any]]:
-    """Two Responses bodies that differ only after the starter prefix.
+def _responses_prefill_bodies(
+    request: dict[str, Any],
+    input_items: list[dict[str, Any]],
+    instructions_sentinels: bool = False,
+    profile: ModelProfile | None = None,
+) -> list[dict[str, Any]]:
+    """Two Responses bodies that differ only after the prefix to prefill.
 
-    Engines that render Responses themselves (Maya) take the exact forwarded
-    request with its input cut to the leading context, plus a sentinel user
-    message. The engine renders both, prefills their common token prefix, and
-    its exact-prefix check decides reuse, so a template difference can only
-    cost a miss, never wrong state.
+    The Responses twins of the chat bodies llama.cpp renders (same prefix, same
+    two sentinels), for engines that render Responses themselves (Maya): the
+    exact forwarded request with the given input plus a sentinel user message
+    (or, for an expandable starter, a sentinel after the instructions). The
+    engine renders both, prefills their common token prefix, and its
+    exact-prefix check decides reuse, so a template difference can only cost a
+    miss, never wrong state.
     """
     base = {
         key: copy.deepcopy(value) for key, value in request.items()
-        if key not in {"input", "stream", "previous_response_id", "background", "store", "generate"}
+        if key not in {"input", "stream", "previous_response_id", "background", "store", "generate",
+                       "id_slot", "cache_prompt"}
         # Router-internal annotations (_marathon_*) are popped before a real forward; a warmup
         # can still carry them, and the engine's Responses validation rejects unknown keys.
         and not key.startswith("_")
     }
-    initial = copy.deepcopy(_leading_context_items(request))
+    items = copy.deepcopy(input_items)
+    if profile is not None and profile.external and profile.reasoning_transport == "responses":
+        # The same outbound translation as the real forward: the stored lineage
+        # keeps reasoning as replay capsules, which the engine does not accept.
+        items = [_external_reasoning_item(item) for item in items]
+    if instructions_sentinels:
+        instructions = request.get("instructions")
+        text = instructions if isinstance(instructions, str) else ""
+        return [
+            {**base, "instructions": "\n\n".join(part for part in (text, sentinel) if part), "input": items}
+            for sentinel in (STARTER_CACHE_INSTRUCTION_SENTINEL, STARTER_CACHE_ALTERNATE_INSTRUCTION_SENTINEL)
+        ]
     return [
-        {**base, "input": initial + [{
+        {**base, "input": items + [{
             "type": "message", "role": "user",
             "content": [{"type": "input_text", "text": sentinel}],
         }]}
         for sentinel in (STARTER_CACHE_SENTINEL, STARTER_CACHE_ALTERNATE_SENTINEL)
     ]
+
+
+class _LazyChatBodies:
+    """The two sentinel chat bodies of a conversation, converted one at a time."""
+
+    def __init__(self, request: dict[str, Any]) -> None:
+        self.request = request
+
+    def __iter__(self):
+        for user_content in (STARTER_CACHE_SENTINEL, STARTER_CACHE_ALTERNATE_SENTINEL):
+            yield _conversation_checkpoint_chat_body(self.request, user_content)
+
+
+def _starter_responses_bodies(
+    request: dict[str, Any], profile: ModelProfile | None = None,
+) -> list[dict[str, Any]]:
+    """The starter's Responses bodies: the leading context, then a sentinel."""
+    return _responses_prefill_bodies(request, _leading_context_items(request), profile=profile)
 
 
 _FIRST_TURN_ROLES = {"user", "developer", "system"}
@@ -1613,7 +1650,8 @@ def _custom_model_profile(root: Path) -> ModelProfile | None:
         supports_parallel_tool_calls=_env_bool(
             "MARATHON_MODEL_PARALLEL_TOOL_CALLS", True
         ),
-        supports_slots=_env_bool("MARATHON_BACKEND_SLOT_API", True),
+        # Maya's slot API takes Qwen's slot path (marathon_cache_backends).
+        supports_slots=_env_bool("MARATHON_BACKEND_SLOT_API", True) or _cache_backend_from_env() == "maya",
         temperature=temperature,
         default_reasoning_level=default_reasoning_level,
         supported_reasoning_levels=supported_reasoning_levels,
@@ -1657,7 +1695,8 @@ def _external_model_profiles() -> dict[str, ModelProfile]:
             supports_parallel_tool_calls=(
                 configured.supports_parallel_tool_calls
             ),
-            supports_slots=False,
+            # Maya's slot API takes Qwen's slot path (marathon_cache_backends).
+            supports_slots=configured.cache_backend == "maya",
             temperature=configured.temperature,
             default_reasoning_level=configured.default_reasoning_level,
             supported_reasoning_levels=tuple(
@@ -4288,18 +4327,11 @@ class RouterState:
         return backend_response
 
     async def _slot_action(self, profile: ModelProfile, action: str, filename: str | None = None) -> dict[str, Any]:
-        payload = {"filename": filename} if filename is not None else None
         # Serialize on-disk save/restore with cross-model retention cleanup.
         async with self.slot_checkpoint_store.lock_io():
             if action == "save":
                 self._defer_idle_checkpoint()
-            result = await self._request_json(
-                profile,
-                "POST",
-                f"/slots/{self.slot_id}?action={action}",
-                payload,
-                retry_connection_error=True,
-            )
+            result = await self._cache_adapter(profile).slot_request(self, profile, action, filename)
             if action == "restore" and filename:
                 for member in self._snapshot_bundle_paths(self._slot_save_dir(profile) / filename):
                     try:
@@ -4409,6 +4441,14 @@ class RouterState:
         return self.slot_save_root / profile.slug
 
     @staticmethod
+    def _token_ids_of(tokenized: Any) -> list[int]:
+        return _token_ids(tokenized)
+
+    @staticmethod
+    def _common_token_prefix(*prompts: list[int]) -> list[int]:
+        return _starter_common_token_prefix(*prompts)
+
+    @staticmethod
     def _snapshot_ready(path: Path) -> bool:
         try:
             return path.is_file() and path.stat().st_size > 0
@@ -4491,135 +4531,6 @@ class RouterState:
     def _cache_adapter(self, profile: ModelProfile) -> CacheAdapter:
         return adapter_for(profile.cache)
 
-    def _cache_target_ready(self, profile: ModelProfile) -> bool:
-        """Cache control reaches one worker; a pooled model only while one is held."""
-        pooled = (profile.slug in getattr(self, "pool_profile_backends", {})
-                  or profile.slug in getattr(self, "pool_slugs", ()))
-        if not pooled:
-            return True
-        return (profile.slug in getattr(self, "pool_slugs", ())
-                and getattr(self, "pool_model", None) is not None)
-
-    ENGINE_STARTER_CONTEXTS_FILE = "engine-starter-contexts.json"
-    ENGINE_STARTER_CONTEXTS_MAX = 16
-
-    def _engine_starter_contexts(self) -> dict[str, list[dict[str, Any]]]:
-        contexts = getattr(self, "engine_starter_contexts", None)
-        if contexts is None:
-            contexts = {}
-            state_dir = getattr(self, "state_dir", None)
-            try:
-                if state_dir is not None:
-                    loaded = json.loads((Path(state_dir) / self.ENGINE_STARTER_CONTEXTS_FILE).read_text())
-                    if isinstance(loaded, dict):
-                        contexts = {k: v for k, v in loaded.items() if isinstance(v, list)}
-            except (OSError, ValueError):
-                pass
-            self.engine_starter_contexts = contexts
-        return contexts
-
-    def _engine_starter_context(
-        self, profile: ModelProfile, request: dict[str, Any], *, warmup: bool,
-    ) -> dict[str, Any]:
-        """Give a warmup the leading context the first real turn will carry.
-
-        A Codex warmup sends only the developer context; the first real turn adds the
-        user-instructions and environment envelopes. Their starters would differ (12.6K vs
-        14.5K tokens for Codex), so the stored full starter would be shadowed by the
-        warmup's shorter one. Remember the real turn's leading context per scaffold
-        (state dir, so new routers benefit) and let a warmup with the same scaffold and the
-        same leading items use it. A stale memory can only cost a cache miss.
-        """
-        leading = _leading_context_items(request)
-        if not leading:
-            return request
-        key = _sha256_text(_stable_json({
-            "model": profile.slug,
-            "instructions": request.get("instructions"),
-            "tools": request.get("tools"),
-            "first": leading[0],
-        }))
-        contexts = self._engine_starter_contexts()
-        if warmup:
-            remembered = contexts.get(key)
-            if (isinstance(remembered, list) and len(remembered) > len(leading)
-                    and remembered[:len(leading)] == leading):
-                return {**request, "input": copy.deepcopy(remembered)}
-            return request
-        if contexts.get(key) != leading:
-            contexts.pop(key, None)
-            contexts[key] = copy.deepcopy(leading)
-            while len(contexts) > self.ENGINE_STARTER_CONTEXTS_MAX:
-                contexts.pop(next(iter(contexts)))
-            state_dir = getattr(self, "state_dir", None)
-            if state_dir is not None:
-                path = Path(state_dir) / self.ENGINE_STARTER_CONTEXTS_FILE
-                try:
-                    temporary = path.with_suffix(".tmp")
-                    temporary.write_text(json.dumps(contexts))
-                    temporary.chmod(0o600)
-                    temporary.replace(path)
-                except OSError:
-                    pass
-        return request
-
-    async def prepare_engine_starter(
-        self,
-        profile: ModelProfile,
-        request: dict[str, Any],
-        *,
-        warmup: bool = False,
-    ) -> dict[str, Any]:
-        """Starter prefix for engines that render, prefill and persist it themselves.
-
-        Same policy as llama.cpp's prepare_starter_cache (one shared tools and
-        initial-instructions prefix per fingerprint, built once, reused by every
-        new session on any worker); the adapter does the mechanics.
-        """
-        capabilities = profile.cache
-        if (not self.starter_cache_enabled or capabilities.slot_files
-                or not capabilities.starter_prefill):
-            return {"mode": "starter-cache-disabled", "status": "skipped"}
-        if not self._cache_target_ready(profile):
-            return {"mode": "starter-cache-unavailable", "status": "skipped",
-                    "reason": "no worker reserved"}
-        request = self._engine_starter_context(profile, request, warmup=warmup)
-        bodies = _starter_responses_bodies(request)
-        fingerprint = _starter_cache_fingerprint(
-            profile, self.backend_cache_id, bodies[0],
-        )
-        # A starter this router already stored is not written again: when a shorter hot prefix
-        # (a Codex warmup carries less leading context than the first real turn) shadows it, the
-        # engine extends the hot prefix and a save would rewrite the same snapshot every new chat.
-        stored = getattr(self, "engine_starters_stored", None)
-        if stored is None:
-            stored = self.engine_starters_stored = set()
-        save_now = fingerprint not in stored
-        started = time.perf_counter()
-        try:
-            result = await self._cache_adapter(profile).prefill(self, profile, bodies, save=save_now)
-        except Exception as exc:
-            return {"mode": "starter-cache-fallback", "status": "error",
-                    "fingerprint": fingerprint, "error": str(exc)}
-        tokens = int(result.get("n_tokens") or 0)
-        cached = int(result.get("n_cached") or 0)
-        save = result.get("save") if isinstance(result.get("save"), dict) else {}
-        restored = tokens > 0 and cached >= tokens
-        if restored or save.get("status") in ("saved", "clean"):
-            stored.add(fingerprint)
-        return {
-            "mode": "restore-starter-cache" if restored else "build-starter-cache",
-            "status": "restored" if restored else "built",
-            "fingerprint": fingerprint,
-            "cache_backend": profile.cache.name,
-            "starter_tokens": tokens,
-            "cached_tokens": cached,
-            "save_status": save.get("status"),
-            "saved_bytes": save.get("saved_bytes") if save.get("status") == "saved" else 0,
-            "prefill_ms": result.get("prompt_ms"),
-            "duration_ms": (time.perf_counter() - started) * 1000.0,
-        }
-
     async def prepare_starter_cache(
         self,
         profile: ModelProfile,
@@ -4636,6 +4547,7 @@ class RouterState:
                 "status": "skipped",
             }
 
+        responses_bodies: list[dict[str, Any]] = []
         if expandable_instructions:
             scaffold_requests: list[dict[str, Any]] = []
             instructions = request.get("instructions")
@@ -4653,12 +4565,17 @@ class RouterState:
             alternate_scaffold_body = _starter_scaffold_chat_body(
                 scaffold_requests[1]
             )
+            if profile.cache.prefills_responses:
+                responses_bodies = _responses_prefill_bodies(
+                    request, [], instructions_sentinels=True, profile=profile)
         else:
             scaffold_body = _starter_context_chat_body(request)
             alternate_scaffold_body = _starter_context_chat_body(
                 request,
                 STARTER_CACHE_ALTERNATE_SENTINEL,
             )
+            if profile.cache.prefills_responses:
+                responses_bodies = _starter_responses_bodies(request, profile)
         fingerprint = _starter_cache_fingerprint(
             profile,
             self.backend_cache_id,
@@ -4708,34 +4625,9 @@ class RouterState:
                 )
             erased = (None if seed_result and seed_result.get("status") == "restored"
                       else await self.erase_slot(profile))
-            tokenized_prompts: list[list[int]] = []
-            for body in (scaffold_body, alternate_scaffold_body):
-                rendered = await self._request_json(
-                    profile, "POST", "/apply-template", body, retry_connection_error=True,
-                )
-                prompt = rendered.get("prompt")
-                if not isinstance(prompt, str) or not prompt:
-                    raise RuntimeError("llama.cpp returned an empty starter prompt")
-                tokenized = await self._request_json(
-                    profile,
-                    "POST",
-                    "/tokenize",
-                    {"content": prompt, "add_special": True, "parse_special": True},
-                    retry_connection_error=True,
-                )
-                tokenized_prompts.append(_token_ids(tokenized))
-            prefilled = await self._request_json(
-                profile,
-                "POST",
-                "/completion",
-                {
-                    "prompt": _starter_common_token_prefix(*tokenized_prompts),
-                    "n_predict": 0,
-                    "id_slot": self.slot_id,
-                    "cache_prompt": True,
-                    **_lora_field(request),
-                },
-                retry_connection_error=True,
+            prefilled = await self._cache_adapter(profile).prefill_common_prefix(
+                self, profile, [scaffold_body, alternate_scaffold_body], responses_bodies,
+                _lora_field(request),
             )
         except Exception as exc:
             try:
@@ -4838,10 +4730,6 @@ class RouterState:
         if getattr(self, "_closing", False) or profile.slug in self.live_slot_by_model:
             return {"status": "skipped"}
         if not profile.supports_slots:
-            if profile.cache.starter_prefill and getattr(self, "starter_cache_enabled", False):
-                # Engine-stored starter (Inkling with cache_backend = "maya"): load the worker, then
-                # prefill and save the starter while the owner types.
-                return self._schedule_engine_starter_prewarm(profile, request)
             # No slot to restore, but a warmup still says this model is about to be used (Majesty sends one
             # while the owner types): load its worker now, so the first request does not wait for the load.
             return self._schedule_model_load(profile)
@@ -4862,67 +4750,6 @@ class RouterState:
         )
         self.starter_prewarm_tasks[profile.slug] = task
         return {"status": "scheduled"}
-
-    def _schedule_engine_starter_prewarm(
-        self, profile: ModelProfile, request: dict[str, Any],
-    ) -> dict[str, Any]:
-        if (getattr(self, "_closing", False)
-                or not getattr(self, "starter_cache_enabled", False)):
-            return {"status": "skipped"}
-        previous = self.starter_prewarm_tasks.get(profile.slug)
-        if previous is not None and not previous.done():
-            return {"status": "already-scheduled"}
-        task = asyncio.create_task(
-            self._prewarm_engine_starter(profile, copy.deepcopy(request)),
-            name=f"marathon-starter-prewarm-{profile.slug}",
-        )
-        self.starter_prewarm_tasks[profile.slug] = task
-        return {"status": "scheduled"}
-
-    async def _prewarm_engine_starter(
-        self, profile: ModelProfile, request: dict[str, Any],
-    ) -> None:
-        current_task = asyncio.current_task()
-        started = time.perf_counter()
-        try:
-            await self.ensure_model_async(profile.slug)
-            async with self.backend_lock:
-                if getattr(self, "_closing", False) or not self._cache_target_ready(profile):
-                    return
-                # Never evict an unsaved hot conversation just to warm a
-                # starter: the engine reports whether its hot state is stored.
-                probe = await self._cache_adapter(profile).probe(self, profile)
-                if probe.get("dirty") or probe.get("busy"):
-                    result = {"status": "skipped", "mode": "engine-conversation-hot"}
-                else:
-                    result = await self.prepare_engine_starter(profile, request, warmup=True)
-            error = result.get("error")
-            self.telemetry.emit(
-                "router.starter_cache.prewarm_completed",
-                {
-                    "profile_slug": profile.slug,
-                    "kind": "starter",
-                    "cache_backend": profile.cache.name,
-                    "status": result.get("status"),
-                    "mode": result.get("mode"),
-                    "starter_tokens": result.get("starter_tokens"),
-                    "saved_bytes": result.get("saved_bytes"),
-                    "error": error,
-                    "duration_ms": (time.perf_counter() - started) * 1000.0,
-                },
-                level="warning" if error else "info",
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            self.telemetry.emit(
-                "router.starter_cache.prewarm_failed",
-                {"profile_slug": profile.slug, "error": str(exc)},
-                level="warning",
-            )
-        finally:
-            if self.starter_prewarm_tasks.get(profile.slug) is current_task:
-                self.starter_prewarm_tasks.pop(profile.slug, None)
 
     def _schedule_model_load(self, profile: ModelProfile) -> dict[str, Any]:
         """Load a model with no slot cache in the background; a model switch cancels it like any starter prewarm."""
@@ -5424,63 +5251,24 @@ class RouterState:
         conversation_input = request.get("input")
         if not isinstance(conversation_input, list) or not conversation_input:
             raise RuntimeError("conversation checkpoint requires non-empty list input")
-        tokenized_prompts: list[list[int]] = []
         conversation_prefix_hash = _conversation_checkpoint_prefix_hash(
             request,
             len(conversation_input),
         )
         if conversation_prefix_hash is None:
             raise RuntimeError("conversation checkpoint has no verifiable input prefix")
-        for user_content in (
-            STARTER_CACHE_SENTINEL,
-            STARTER_CACHE_ALTERNATE_SENTINEL,
-        ):
-            # Render and tokenize one variant at a time. Holding both converted
-            # conversations and both rendered prompts at once doubles peak memory.
-            body = _conversation_checkpoint_chat_body(request, user_content)
-            rendered = await self._request_json(
-                profile,
-                "POST",
-                "/apply-template",
-                body,
-                retry_connection_error=True,
-            )
-            self._defer_idle_checkpoint()
-            prompt = rendered.get("prompt")
-            if not isinstance(prompt, str) or not prompt:
-                raise RuntimeError(
-                    "llama.cpp returned an empty conversation checkpoint prompt"
-                )
-            tokenized = await self._request_json(
-                profile,
-                "POST",
-                "/tokenize",
-                {
-                    "content": prompt,
-                    "add_special": True,
-                    "parse_special": True,
-                },
-                retry_connection_error=True,
-            )
-            tokenized_prompts.append(_token_ids(tokenized))
-            self._defer_idle_checkpoint()
-
-        prompt_tokens = _starter_common_token_prefix(*tokenized_prompts)
-        prefilled = await self._request_json(
-            profile,
-            "POST",
-            "/completion",
-            {
-                "prompt": prompt_tokens,
-                "n_predict": 0,
-                "id_slot": self.slot_id,
-                "cache_prompt": True,
-                **_lora_field(request),
-            },
-            retry_connection_error=True,
+        adapter = self._cache_adapter(profile)
+        prefilled = await adapter.prefill_common_prefix(
+            self, profile,
+            # Built lazily for llama.cpp: holding both converted conversations
+            # at once doubles peak memory.
+            _LazyChatBodies(request),
+            _responses_prefill_bodies(request, conversation_input, profile=profile)
+            if profile.cache.prefills_responses else [],
+            _lora_field(request),
         )
         return {
-            "context_tokens": len(prompt_tokens),
+            "context_tokens": int(prefilled["context_tokens"]),
             "conversation_item_count": len(conversation_input),
             "conversation_prefix_hash": conversation_prefix_hash,
             "timings": prefilled.get("timings"),
@@ -5493,9 +5281,6 @@ class RouterState:
         force: bool,
     ) -> dict[str, Any]:
         profile = self.available_profiles.get(candidate.profile_slug)
-        if profile is not None and not profile.cache.slot_files and profile.cache.explicit_save:
-            async with self.backend_lock:
-                return await self._save_engine_checkpoint_locked(profile, candidate, force=force)
         if profile is None or not profile.supports_slots:
             return {"status": "skipped", "reason": "model no longer supports slots"}
 
@@ -5504,47 +5289,6 @@ class RouterState:
                 candidate,
                 force=force,
             )
-
-    async def _save_engine_checkpoint_locked(
-        self,
-        profile: ModelProfile,
-        candidate: ConversationCheckpointCandidate,
-        *,
-        force: bool = False,
-    ) -> dict[str, Any]:
-        """Idle/unload checkpoint for engines that own their snapshot store.
-
-        Marathon decides when (idle, before unload) with the same growth rule
-        as llama.cpp; the engine persists its hot prompt boundary and reports
-        "clean" without writing when that exact state is already stored.
-        """
-        self._defer_idle_checkpoint()
-        if self.last_response_by_model.get(profile.slug) != candidate.response_id:
-            return {"status": "skipped",
-                    "reason": "engine conversation has advanced beyond this checkpoint"}
-        if not self._cache_target_ready(profile):
-            return {"status": "skipped", "reason": "no worker reserved"}
-        saved_tokens = getattr(self, "engine_checkpoint_tokens", {})
-        key = (profile.slug, candidate.prompt_cache_key)
-        growth = candidate.context_tokens - saved_tokens.get(key, -10**12)
-        if not force and 0 <= growth < self.slot_snapshot_min_token_growth:
-            # A small append replays quickly from the stored boundary on resume;
-            # the engine still persists the latest state on switch and unload.
-            return {"status": "skipped",
-                    "reason": "conversation has not grown enough since the last checkpoint",
-                    "context_tokens": candidate.context_tokens}
-        result = await self._cache_adapter(profile).save(self, profile)
-        status = result.get("status")
-        if status in ("saved", "queued", "clean"):
-            self.engine_checkpoint_tokens = {**saved_tokens, key: candidate.context_tokens}
-        return {
-            "status": "saved" if status in ("saved", "queued") else "skipped",
-            "reason": f"engine checkpoint {status}",
-            "cache_backend": profile.cache.name,
-            "size_bytes": result.get("size_bytes"),
-            "context_tokens": result.get("context_tokens") or candidate.context_tokens,
-            "duration_ms": result.get("duration_ms"),
-        }
 
     async def _save_conversation_checkpoint_locked(
         self,
@@ -7035,10 +6779,12 @@ class RouterState:
         if delta_only_restore:
             forward_request.pop("instructions", None)
             forward_request["tools"] = []
-        if profile.supports_slots:
+        if profile.supports_slots and profile.cache.slot_request_fields:
             forward_request["id_slot"] = self.slot_id
             forward_request["cache_prompt"] = True
         else:
+            # Maya serves one slot and always caches; its Responses validation
+            # rejects llama.cpp's fields.
             forward_request.pop("id_slot", None)
             forward_request.pop("cache_prompt", None)
         forward_request["stream"] = False
@@ -7259,20 +7005,6 @@ class RouterState:
                     "reason": "backend replays full lineage and manages its own prefix cache",
                 }
                 self._clear_live_slot(profile.slug)
-                if (
-                    starter_root
-                    and profile.cache.starter_prefill
-                    and _codex_request_kind(forward_request) != "compaction"
-                    and _is_first_turn_input(forward_request.get("input"))
-                ):
-                    # A new conversation starts from the shared starter prefix.
-                    # The engine restores a stored conversation by itself, so
-                    # resumed conversations need no router action here.
-                    starter_cache_result = await self.prepare_engine_starter(
-                        profile, forward_request,
-                    )
-                    if starter_cache_result.get("status") in {"built", "restored"}:
-                        slot_prepare_mode = str(starter_cache_result["mode"])
             elif (
                 compaction_source is not None
                 and self.live_slot_by_model.get(profile.slug) == compaction_source.response_id
