@@ -155,8 +155,9 @@ protocol-level notification stream rather than claimed visual verification.
    parity and would require architecture changes beyond this pass.
 4. File-edit diffs cover text files under `/workspace` within size/count bounds;
    very large or binary/generated artifacts are intentionally not diffed.
-5. No integrated performance re-measure of the connected UI; the prior 30%
-   result measured the runners, not this frontend.
+5. Integrated performance varies across conversations. The original three-project
+   multi-turn comparison used the actual TUI and bridge, not just raw runners.
+   See the measurements and qualifications below.
 
 ## Changes on `trial/unreal-engine-ui` (2026-09-24, parity pass)
 
@@ -203,16 +204,114 @@ reasoning settings, sequential on the same hardware:
 
 - Marathon: 805.47s total (78 requests, 63,757 output tokens)
 - Unreal:   841.85s total (91 requests, 71,059 output tokens)
-- Delta: +4.5% (within noise; below the 10% investigation threshold)
+- Delta: +4.5%. One paired conversation cannot establish the noise range.
 - Both reached 15/15 final checks (`all_checks_pass = True`)
-- Unreal used more requests/tokens due to slightly different tool-use patterns
-  (more individual Bash calls), not adapter overhead
+- Neither completed turn 5 within its 300s limit. Passing final file checks is
+  not the same as successfully completing the conversation.
+- Unreal failed the snapshot deep-copy check on turn 4 (14/15), then repaired
+  it on turn 5. Marathon passed all 15 functional checks on both turns.
+- At timeout, reports were 546 words (Unreal) and 533 (Marathon), exceeding the
+  requested under-500-word limit. The original grader checked report existence,
+  not that length constraint.
 - Both hit the 300s per-turn timeout at turn 5; the 14/15 regression at
-  turn 4 was recovered by turn 5 for Unreal (as it was for Marathon)
+  turn 4 was recovered by turn 5 for Unreal only.
 
 Evidence: `.marathon/unreal-agent-eval/mt-parity-check/summary.json`
 
-The measured difference does not indicate a material regression from the
-adapter changes. The earlier 30% advantage (measured on the 3-project ledger
-benchmark) reflects different task characteristics and prompt lengths; this
-single-task check is a sanity guard, not a replacement for the full suite.
+The earlier three-project comparison included this exact cache fixture
+(`suite_sha256` matches). Its cache conversation took 426.86s for Unreal and
+612.87s for Marathon, with all five turns completed and passing. Its per-turn
+limit was 600s, not 300s. Do not attribute the later slowdown to a different
+cache task, or predict that another run must recover the original advantage.
+
+### Follow-up trace audit
+
+Cleanup note: retired efficiency trial scripts and raw runs named below were
+moved to Trash after preserving these findings. See
+[the current evaluation protocol](MARATHON-EFFICIENCY-AUDIT.md). Their old paths
+are historical references, not active benchmark inputs.
+
+Only synthetic benchmark artifacts were inspected. The old and new Unreal
+cache runs had identical initial input, tool schemas, sampling and reasoning
+settings; their session cache keys differed. UI rendering changes do not
+feed the rendered diffs or tool display back into Unreal's conversation.
+
+The slow run spent about 98% of measured time inside model HTTP requests.
+Repeated snapshot pairs on these small frozen workspaces took less than 1ms
+(median of 20 trials per workspace). This rules out snapshot cost as the main
+explanation for this sample, not for arbitrarily large real projects.
+
+A concrete source of extra work was repeated report rewriting: before each
+turn's final recorded model request, report-editing tool calls numbered
+1/6/13/15/16, versus 1/1/1/2/2 in the earlier fast run. On turn 4 the model
+reduced a 586-word report through many tiny edits, including no-op replacements,
+before reaching 499 words. This is observed agent behavior, not evidence that
+the adapter added those round trips. A bounded prompt experiment targets that
+waste without changing medium reasoning, model quantization, or correctness
+requirements; it must be validated before changing the live trial defaults.
+
+Matching newly emitted report-edit commands to the next recorded request gives
+this attribution (model request time, not shell execution time):
+
+| Cache turn | Earlier run: report-edit requests / seconds | Slow parity run: report-edit requests / seconds |
+| --- | --- | --- |
+| 1 | 1 / 12.4 | 1 / 15.1 |
+| 2 | 1 / 10.8 | 6 / 38.3 |
+| 3 | 1 / 12.7 | 13 / 91.2 |
+| 4 | 2 / 23.0 | 15 / 154.7 |
+| 5 | 2 / 29.1 | 16 / 163.7 |
+
+Approximately 375 seconds of the observed 415-second increase are in requests
+generating report edits. Turn 3 alone spent 91 of 115 seconds on that work.
+The timed-out final request has no completed usage measurement and is not
+included in this attribution. This benchmark is sensitive to report-length
+compliance, not just coding and tool-loop efficiency.
+
+The first efficiency-prompt experiment (`mt-eff1`) is rejected: it passed the
+functional checks through turn 4, but timed out at 300.14s on that turn while
+repeatedly emitting an identical edit and leaving a 564-word report. It did not
+reach turn 5; the subsequent Marathon comparison was canceled, so there is no
+valid paired speed result for that experiment.
+
+A narrow advisory loop guard was also tested, then removed from application
+code. Its source and synthetic tests remain only in the ignored experiment
+directory, and its temporary runtime callback hook was removed.
+In `loop-replay2`, replaying the stalled request without the guard reproduced
+the exact same command. Adding the advisory changed the proposed command but
+reproduced the same 564-word report content. That is not a demonstrated
+recovery. An earlier developer-message variant failed local-template
+validation (HTTP 500); the current experiment annotates the tool result instead.
+Neither proposal justifies a claim of restored speed or unchanged general
+accuracy.
+
+### Bounded three-turn follow-up
+
+`mt-guard1` started both actual TUIs from the same previously verified cache
+project (the older Marathon turn-2 snapshot). Both received the earlier
+requirements, then three planned turns: resize, dump/restore, and an audit.
+GPU 3, same worker/model, medium reasoning, 300s turn cap, Unreal first.
+This is a continuation fixture, not the original five-turn benchmark. The
+experimental loop guard was enabled for Unreal but never triggered, so it
+made no inference-input changes and cannot receive credit for these timings.
+
+| Turn | Unreal | Regular Marathon |
+| --- | --- | --- |
+| Resize | 57.33s, 13/13 checks | 142.86s, 13/13 checks |
+| Dump/restore | 187.51s, 14/15 checks | 300.10s timeout, 15/15 checks |
+| Audit | 172.23s, still 14/15 | Not attempted after timeout |
+
+Unreal used shallow copies and left nested snapshot values shared with the
+live cache, contrary to the explicit requirement. Its audit called this a
+limitation instead of repairing it; 61 self-written tests passed, but the
+independent nested-value check still failed. Marathon's timed-out snapshot
+implementation passed the 15 functional checks and its 54 self-written tests,
+but its report was still 516 words. Unreal's reports were 496/499/497 words.
+There is no valid whole-conversation winner: one engine left a code defect,
+the other did not finish. Do not compare their unequal completed-turn totals.
+
+Outcome: no speed optimization promoted. The original application bridge and
+staged runtime were restored, with only this tracked documentation corrected.
+All 29 existing Unreal tests passed with the compiled boundary test enabled.
+Six synthetic advisory-guard unit tests passed, but the behavioral replay did
+not qualify the guard for deployment. Only synthetic benchmark data was read;
+GPU 3 was unloaded and its lease released after the experiments.
