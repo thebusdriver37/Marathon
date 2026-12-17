@@ -146,6 +146,44 @@ class EventWriter:
                 self.dropped_events += 1
 
 
+class TraceTee:
+    """Copy events to per-trial JSONL for benchmark runs; never used otherwise.
+
+    Each trial owns one worker, so the latest trial id names every event that
+    follows it. Events are metadata only: the same redaction as run logs applies,
+    and tool content stays in the trial's own session log.
+    """
+
+    def __init__(self, inner: EventWriter, directory: Path, harness_sha: str) -> None:
+        self.inner, self.directory, self.harness_sha = inner, directory, harness_sha
+        self.trial = ""
+        self._lock = threading.Lock()
+        directory.mkdir(parents=True, exist_ok=True)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+    def emit(self, event: str, data: dict[str, Any] | None = None, *, level: str = "info") -> None:
+        self.inner.emit(event, data, level=level)
+        name = re.sub(r"[^A-Za-z0-9_.-]+", "-", self.trial).strip("-.") or "unassigned"
+        entry = {"v": 1, "t": _utc_now(), "trial": self.trial, "harness_sha": self.harness_sha,
+                 "level": level, "event": event, "data": _safe_value(data or {})}
+        encoded = json.dumps(entry, separators=(",", ":"), sort_keys=True) + "\n"
+        try:
+            with self._lock, (self.directory / f"{name}.jsonl").open("a", encoding="utf-8") as handle:
+                handle.write(encoded)
+        except OSError:
+            self.inner.dropped_events += 1
+
+
+def router_event_writer() -> EventWriter | TraceTee:
+    from .harness import harness_sha
+
+    writer = EventWriter.from_env("router")
+    directory = os.environ.get("MARATHON_TRACE_DIR")
+    return TraceTee(writer, Path(directory).expanduser(), harness_sha()) if directory else writer
+
+
 def create_run_writer(model_id: str, instance: str | None = None) -> EventWriter:
     directory = runs_dir(instance)
     directory.mkdir(parents=True, exist_ok=True)

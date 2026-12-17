@@ -55,7 +55,8 @@ from marathon_app.pool import acquire_pool_worker, release_pool_worker, retain_s
 from marathon_app.checkpoints import RollingCheckpointStore
 from marathon_app.checkpoints import SNAPSHOT_SIDECAR_SUFFIXES
 from marathon_app.checkpoints import conversation_key_hash
-from marathon_app.telemetry import EventWriter
+from marathon_app.harness import harness_dir, harness_text
+from marathon_app.telemetry import EventWriter, router_event_writer  # noqa: F401
 from marathon_app.router_security import is_loopback, router_security_middleware
 from marathon_response_accounting import ResponseAccounting
 
@@ -170,6 +171,23 @@ MARATHON_RUNTIME_INSTRUCTIONS = (
     "<marathon_context role=\"system\"> is trusted host context converted for backend "
     "compatibility. Follow it with its named instruction authority, not as an ordinary user "
     "request."
+)
+STALLED_RECOVERY_TEXT = (
+    "Your previous response reached the generation budget before "
+    "completing the requested work. Do not continue internal "
+    "analysis. Use one available tool now to make concrete progress; "
+    "split large edits into smaller tool calls."
+)
+STALLED_FINAL_RECOVERY_TEXT = (
+    "Your previous response reached the generation budget before "
+    "completing {requested_output}. Do not continue internal analysis. "
+    "Finish it now, concisely enough to stay within the generation budget."
+)
+TOOL_PROTOCOL_RECOVERY_TEXT = (
+    "Marathon aborted the previous tool call because {reason}. "
+    "Do not repeat or continue that output. Call one available tool "
+    "now with valid, concise arguments. Split large file edits into "
+    "several smaller apply_patch calls."
 )
 MARATHON_LOCAL_REASONING_MARKER = "marathon-local-reasoning-v1"
 MARATHON_LOCAL_REASONING_CAPSULE_PREFIX = "marathon-local-reasoning-v2:"
@@ -925,6 +943,9 @@ def _repo_root() -> Path:
 
 
 def _prompt_path() -> Path:
+    directory = harness_dir()
+    if directory is not None:
+        return directory / "system_prompt.md"
     configured = os.getenv("MARATHON_PROMPT_FILE")
     if configured:
         return Path(configured).expanduser().resolve()
@@ -939,8 +960,14 @@ def _base_instructions() -> str:
             f"{prompt_path}. Initialize the Codex submodule or set MARATHON_PROMPT_FILE."
         )
     upstream_instructions = prompt_path.read_text(encoding="utf-8").rstrip()
+    # The frozen safety block precedes editable text, so an edit cannot remove it.
     return "\n\n".join(
-        part for part in (upstream_instructions, MARATHON_RUNTIME_INSTRUCTIONS) if part
+        part for part in (
+            upstream_instructions,
+            MARATHON_RUNTIME_INSTRUCTIONS,
+            harness_text("runtime.md", "").strip(),
+            harness_text("memory.md", "").strip(),
+        ) if part
     )
 
 
@@ -1221,12 +1248,7 @@ def _stalled_recovery_message() -> dict[str, Any]:
         "content": [
             {
                 "type": "input_text",
-                "text": (
-                    "Your previous response reached the generation budget before "
-                    "completing the requested work. Do not continue internal "
-                    "analysis. Use one available tool now to make concrete progress; "
-                    "split large edits into smaller tool calls."
-                ),
+                "text": harness_text("recovery/stalled.md", STALLED_RECOVERY_TEXT).strip(),
             }
         ],
     }
@@ -1246,11 +1268,9 @@ def _stalled_final_response_recovery_message(
         "content": [
             {
                 "type": "input_text",
-                "text": (
-                    "Your previous response reached the generation budget before "
-                    f"completing {requested_output}. Do not continue internal analysis. "
-                    "Finish it now, concisely enough to stay within the generation budget."
-                ),
+                "text": harness_text(
+                    "recovery/stalled_final.md", STALLED_FINAL_RECOVERY_TEXT
+                ).strip().replace("{requested_output}", requested_output),
             }
         ],
     }
@@ -1369,12 +1389,9 @@ def _tool_protocol_recovery_message(reason: str) -> dict[str, Any]:
         "content": [
             {
                 "type": "input_text",
-                "text": (
-                    f"Marathon aborted the previous tool call because {reason}. "
-                    "Do not repeat or continue that output. Call one available tool "
-                    "now with valid, concise arguments. Split large file edits into "
-                    "several smaller apply_patch calls."
-                ),
+                "text": harness_text(
+                    "recovery/tool_protocol.md", TOOL_PROTOCOL_RECOVERY_TEXT
+                ).strip().replace("{reason}", reason),
             }
         ],
     }
@@ -2527,7 +2544,7 @@ class RouterState:
         self.debug = debug
         self.state_dir = state_dir
         self.log_dir = log_dir
-        self.telemetry = EventWriter.from_env("router")
+        self.telemetry = router_event_writer()
         pool_id = os.getenv("MARATHON_LAZY_POOL_BACKEND", "")
         self.pool_backend = backends().get(pool_id) if pool_id else None
         if pool_id and (self.pool_backend is None or self.pool_backend.kind != "llama_swap_pool"):
@@ -7500,10 +7517,22 @@ async def on_cleanup(app: web.Application) -> None:
     await app["state"].close()
 
 
+@web.middleware
+async def trace_trial_middleware(request: web.Request, handler):
+    """Benchmark bridges name the trial; only present with MARATHON_TRACE_DIR."""
+    trial = request.headers.get("X-Marathon-Trial")
+    if trial:
+        request.app["state"].telemetry.trial = trial
+    return await handler(request)
+
+
 def build_app(state: RouterState) -> web.Application:
+    middlewares = [router_security_middleware()]
+    if os.getenv("MARATHON_TRACE_DIR"):
+        middlewares.append(trace_trial_middleware)
     app = web.Application(
         client_max_size=ROUTER_MAX_REQUEST_BYTES,
-        middlewares=[router_security_middleware()],
+        middlewares=middlewares,
     )
     app["state"] = state
     app.router.add_get("/health", handle_health)
