@@ -43,22 +43,25 @@ class CacheCapabilities:
     persists_on_unload: bool
     # The engine can prefill (and persist) a shared prefix without generating.
     starter_prefill: bool
+    # The engine has no control API, so seed its prefix cache with a minimal
+    # generating request carrying the exact prompt prefix.
+    prefill_by_generation: bool
 
 
 LLAMACPP_SLOTS = CacheCapabilities(
     name="llamacpp-slots", slot_files=True, explicit_save=True,
     restores_by_prefix=False, persists_on_switch=False, persists_on_unload=False,
-    starter_prefill=True,
+    starter_prefill=True, prefill_by_generation=False,
 )
 MAYA_PREFIX = CacheCapabilities(
     name="maya-prefix", slot_files=False, explicit_save=True,
     restores_by_prefix=True, persists_on_switch=True, persists_on_unload=True,
-    starter_prefill=True,
+    starter_prefill=True, prefill_by_generation=False,
 )
 ENGINE_PREFIX = CacheCapabilities(
     name="engine-prefix", slot_files=False, explicit_save=False,
     restores_by_prefix=False, persists_on_switch=False, persists_on_unload=False,
-    starter_prefill=False,
+    starter_prefill=False, prefill_by_generation=True,
 )
 
 CACHE_BACKENDS = ("llamacpp", "maya", "engine")

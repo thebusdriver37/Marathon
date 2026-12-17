@@ -11,7 +11,7 @@ declares what the engine already does by itself.
 | --- | --- | --- | --- | --- | --- |
 | `llamacpp-slots` | `supports_slots = true` | `/slots/0?action=save` file | file by name | template, tokenize, prefill, save | nothing |
 | `maya-prefix` | external model `cache_backend = "maya"` | `/slots/0?action=save` (engine store) | automatic on exact prefix | `/cache/prefill` with save | persist on switch and on unload |
-| `engine-prefix` | default otherwise | none | none | none | in-memory prefix cache only |
+| `engine-prefix` | default otherwise | none | none | one generated token seeds a warmup prefix | in-memory prefix cache only |
 
 The llama.cpp adapter is a facade over the router's existing methods, so the
 Qwen path makes exactly the same backend calls as before (`ModelProfile.cache`
@@ -34,13 +34,16 @@ entry: `cache_backend = "maya"`, with workers running a runtime image that has
 calls fail softly (starter `status = "error"`, checkpoint logged as failed) and
 the native lazy cache keeps working as before.
 
-Warmups: a warmup for a model without slots loads its worker; with an engine
-starter it then prefills the starter while the owner types. A Codex warmup carries
-only the developer context, while the first real turn adds the user-instructions
-and environment envelopes. The router remembers the first turn's leading context
-per scaffold (`engine-starter-contexts.json` in the instance state dir), so later
-warmups build the exact starter the first turn uses (prepare 41 ms, 0 B), and it
-does not rewrite a starter it already stored.
+Warmups: a warmup for a model without slots loads its worker. With a Maya
+starter it then prefills the starter while the owner types. A resumed Codex
+thread sends its history in the warmup; for `engine-prefix` Marathon forwards
+that exact prefix as a one-token request, seeding the engine's own cache before
+the first turn. A fresh Codex warmup carries only the developer context, while
+the first real turn adds the user-instructions and environment envelopes. The
+router remembers the first turn's leading context per scaffold
+(`engine-starter-contexts.json` in the instance state dir), so later warmups
+build the exact starter the first turn uses (prepare 41 ms, 0 B), and it does
+not rewrite a starter it already stored.
 
 Probe: `scripts/evals/unified_cache_probe.py` runs one yardstick (new session,
 turns, switch, idle checkpoint, resume after restart, cold control) through an

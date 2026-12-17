@@ -1027,6 +1027,36 @@ context = 32768
                 self.assertEqual(local["input"][0]["encrypted_content"], saved["encrypted_content"])
                 self.assertEqual(local["input"][0]["content"][0]["type"], "text")
 
+    def test_external_backend_receives_loop_appended_reasoning_as_reasoning_text(self) -> None:
+        # Web-search loop iterations append freshly sanitized output (local
+        # `text` replay parts); Maya rejects those with a 400.
+        state = object.__new__(router_module.RouterState)
+        appended = state.sanitize_output_item({
+            "type": "reasoning", "summary": [],
+            "content": [{"type": "reasoning_text", "text": "Mid-turn reasoning."}],
+        })
+        self.assertEqual(appended["content"][0]["type"], "text")
+        call = {"type": "function_call", "name": "web_search", "call_id": "c1", "arguments": "{}"}
+        payload = {"input": [{"role": "user", "content": "Find it."}, appended, call]}
+        sent: list[dict] = []
+
+        async def fake_request_json(profile, method, path, request):
+            sent.append(request)
+            return {"output": []}
+
+        state._request_json = fake_request_json
+        state.telemetry = mock.Mock()
+        external = replace(fixture_profile(), external=True, supports_slots=False)
+        asyncio.run(state._request_with_image_limit(external, copy.deepcopy(payload), None))
+        self.assertEqual(sent[-1]["input"][1], {
+            "type": "reasoning", "summary": [],
+            "content": [{"type": "reasoning_text", "text": "Mid-turn reasoning."}],
+        })
+        self.assertEqual(sent[-1]["input"][2], call)
+        # llama.cpp keeps its own replay format.
+        asyncio.run(state._request_with_image_limit(fixture_profile(), copy.deepcopy(payload), None))
+        self.assertEqual(sent[-1]["input"][1], appended)
+
     def test_external_reasoning_replay_does_not_require_slots_api(self) -> None:
         state = object.__new__(router_module.RouterState)
         saved = state.sanitize_output_item({
@@ -1887,6 +1917,67 @@ context = 32768
         state.prepare_starter_cache.assert_not_awaited()
         self.assertNotIn(profile.slug, state.starter_prewarm_tasks)
 
+    def test_history_warmup_prefills_engine_prefix_without_a_pool_lease(self) -> None:
+        profile = replace(fixture_profile(), supports_slots=False, external=True)
+        state = object.__new__(router_module.RouterState)
+        state._closing = False
+        state.pool_backend = object()  # configured globally, but this external model is not pooled
+        state.pool_handle = None
+        state.pool_slugs = set()
+        state.pool_profile_backends = {}
+        state.live_slot_by_model = {}
+        state.starter_prewarm_tasks = {}
+        state.backend_lock = asyncio.Lock()
+        state.ensure_model_async = mock.AsyncMock(return_value=profile)
+        state.telemetry = mock.Mock()
+        sent: list[dict[str, object]] = []
+
+        async def fake_request_json(_profile, _method, _path, request):
+            sent.append(request)
+            return {"usage": {"input_tokens": 159_180,
+                             "input_tokens_details": {"cached_tokens": 53_454}}}
+
+        state._request_json = fake_request_json
+        history = [{"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "old turn"}]}]
+        request = {
+            "instructions": "stable",
+            "tools": [],
+            "input": history,
+            "previous_response_id": "resp-old",
+            "background": True,
+            "store": False,
+            "generate": False,
+            "_marathon_web_search_enabled": True,
+        }
+
+        async def run_prewarm() -> dict[str, object]:
+            result = state.schedule_starter_cache_prewarm(
+                profile, request, "warm-response", "session-a",
+            )
+            await state.starter_prewarm_tasks[profile.slug]
+            return result
+
+        scheduled = asyncio.run(run_prewarm())
+
+        self.assertEqual(scheduled, {"status": "scheduled", "kind": "engine-prefill"})
+        state.ensure_model_async.assert_awaited_once_with(profile.slug)
+        self.assertEqual(len(sent), 1)
+        forwarded = sent[0]
+        self.assertEqual(forwarded["input"], history)
+        self.assertEqual(forwarded["max_output_tokens"], 1)
+        self.assertIs(forwarded["stream"], False)
+        for removed in ("generate", "previous_response_id", "background", "store",
+                        "_marathon_web_search_enabled"):
+            self.assertNotIn(removed, forwarded)
+        completed = [
+            call.args[1] for call in state.telemetry.emit.call_args_list
+            if call.args[0] == "router.engine_prefix.prewarm_completed"
+        ]
+        self.assertEqual(completed[0]["input_tokens"], 159_180)
+        self.assertEqual(completed[0]["cached_tokens"], 53_454)
+        self.assertNotIn(profile.slug, state.starter_prewarm_tasks)
+
     def test_background_prewarm_prefers_a_conversation_checkpoint(self) -> None:
         profile = fixture_profile()
         state = object.__new__(router_module.RouterState)
@@ -1987,9 +2078,82 @@ context = 32768
             state.live_slot_by_model[profile.slug],
             "real-response",
         )
-        self.assertNotIn(profile.slug, state.starter_slot_models)
-        self.assertNotIn(profile.slug, state.prewarmed_starter_slot_models)
-        self.assertNotIn(profile.slug, state.starter_prewarm_tasks)
+
+    def test_background_prewarm_switches_to_another_conversation_on_same_model(self) -> None:
+        profile = fixture_profile()
+        state = object.__new__(router_module.RouterState)
+        state._closing = False
+        state.starter_cache_enabled = True
+        state.live_slot_by_model = {profile.slug: "resp-a"}
+        state.live_prompt_cache_key_by_model = {profile.slug: "session-a"}
+        state.pending_checkpoints = {profile.slug: object()}
+        state.starter_slot_models = set()
+        state.prewarmed_starter_slot_models = set()
+        state.prewarmed_conversation_slot_models = set()
+        state.starter_prewarm_tasks = {}
+        state.backend_lock = asyncio.Lock()
+        state.ensure_model_async = mock.AsyncMock(return_value=profile)
+        state.flush_conversation_checkpoints = mock.AsyncMock(return_value=[])
+        state.prepare_conversation_checkpoint = mock.AsyncMock(
+            return_value={
+                "mode": "restore-conversation-checkpoint",
+                "status": "restored",
+            }
+        )
+        state.prepare_starter_cache = mock.AsyncMock()
+        state.telemetry = mock.Mock()
+
+        async def run_prewarm() -> tuple[dict[str, object], dict[str, object]]:
+            same = state.schedule_starter_cache_prewarm(
+                profile, {"instructions": "stable", "tools": [], "input": []}, "warm-a", "session-a",
+            )
+            switched = state.schedule_starter_cache_prewarm(
+                profile, {"instructions": "stable", "tools": [], "input": []}, "warm-b", "session-b",
+            )
+            await state.starter_prewarm_tasks[profile.slug]
+            return same, switched
+
+        same, switched = asyncio.run(run_prewarm())
+
+        self.assertEqual(same["status"], "skipped")
+        self.assertEqual(switched["status"], "scheduled")
+        state.flush_conversation_checkpoints.assert_awaited_once()
+        state.prepare_conversation_checkpoint.assert_awaited_once()
+        self.assertEqual(state.live_slot_by_model[profile.slug], "warm-b")
+        self.assertEqual(state.live_prompt_cache_key_by_model[profile.slug], "session-b")
+        self.assertIn(profile.slug, state.prewarmed_conversation_slot_models)
+
+    def test_cancel_stale_prewarms_aborts_other_model_or_conversation(self) -> None:
+        state = object.__new__(router_module.RouterState)
+        state.starter_prewarm_tasks = {}
+
+        async def run() -> tuple[bool, bool, bool]:
+            never = asyncio.Event()
+            t_other_model = asyncio.create_task(never.wait())
+            setattr(t_other_model, "_marathon_cache_key", "session-x")
+            t_other_conv = asyncio.create_task(never.wait())
+            setattr(t_other_conv, "_marathon_cache_key", "session-old")
+            t_same = asyncio.create_task(never.wait())
+            setattr(t_same, "_marathon_cache_key", "session-now")
+            state.starter_prewarm_tasks = {
+                "other-model": t_other_model,
+                "same-model": t_other_conv,
+            }
+            await state._cancel_stale_prewarms("same-model", "session-now")
+            other_model_cancelled = t_other_model.cancelled()
+            other_conv_cancelled = t_other_conv.cancelled()
+
+            state.starter_prewarm_tasks = {"same-model": t_same}
+            await state._cancel_stale_prewarms("same-model", "session-now")
+            same_cancelled = t_same.cancelled()
+            t_same.cancel()
+            await asyncio.gather(t_same, return_exceptions=True)
+            return other_model_cancelled, other_conv_cancelled, same_cancelled
+
+        other_model_cancelled, other_conv_cancelled, same_cancelled = asyncio.run(run())
+        self.assertTrue(other_model_cancelled)
+        self.assertTrue(other_conv_cancelled)
+        self.assertFalse(same_cancelled)
 
     def test_root_resume_after_warmup_attempts_conversation_checkpoint(self) -> None:
         profile = fixture_profile()
@@ -5076,6 +5240,46 @@ context = 32768
 
         self.assertEqual(list(state.web_turn_progress), ["second", "third"])
         self.assertIsNone(state.load_web_turn_progress("expired"))
+
+    def test_coerce_function_call_item_fixes_stringified_numbers_and_reports_types(self) -> None:
+        tools = [
+            {
+                "type": "function",
+                "name": "write_stdin",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "session_id": {"type": "number"},
+                        "chars": {"type": "string"},
+                        "yield_time_ms": {"type": "integer"},
+                    },
+                    "required": ["session_id"],
+                },
+            }
+        ]
+        item = {
+            "type": "function_call",
+            "name": "write_stdin",
+            "call_id": "c1",
+            "arguments": '{"session_id":"68098","chars":"123","yield_time_ms":"30000"}',
+        }
+        coerced = router_module._coerce_function_call_item(item, tools)
+        self.assertEqual(
+            json.loads(coerced["arguments"]),
+            {"session_id": 68098, "chars": "123", "yield_time_ms": 30000},
+        )
+        self.assertIsNone(router_module._response_tool_protocol_error({"output": [coerced]}, 1000, tools))
+
+        bad_item = {
+            "type": "function_call",
+            "name": "write_stdin",
+            "call_id": "c2",
+            "arguments": '{"session_id":"not-a-number"}',
+        }
+        err = router_module._response_tool_protocol_error({"output": [bad_item]}, 1000, tools)
+        self.assertIsNotNone(err)
+        self.assertIn("expected 'number'", err)
+        self.assertIn("got 'str'", err)
 
 
 if __name__ == "__main__":

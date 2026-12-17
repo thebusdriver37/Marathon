@@ -251,7 +251,7 @@ class PoolRoutingTests(unittest.IsolatedAsyncioTestCase):
         async with self.state.pool_request("local"):
             self.assertEqual(self.state.pool_model, "worker-1")
 
-    async def test_remote_request_waits_for_active_local_request(self):
+    async def test_remote_request_runs_concurrently_with_active_local_request(self):
         entered = asyncio.Event()
 
         async def remote():
@@ -260,13 +260,65 @@ class PoolRoutingTests(unittest.IsolatedAsyncioTestCase):
 
         async with self.state.pool_request("local"):
             task = asyncio.create_task(remote())
-            await asyncio.sleep(0)
-            self.assertFalse(entered.is_set())
+            await asyncio.wait_for(entered.wait(), 1)
             self.assertIsNotNone(self.state.pool_handle)
-        await task
-        self.assertTrue(entered.is_set())
-        self.assertIsNotNone(self.state.pool_handle)
-        self.assertIsNotNone(self.state.pool_release_task)
+            self.assertIsNone(self.state.pool_release_task)
+            await task
+        # Once local is idle, a subsequent remote request still schedules grace unload.
+        async with self.state.pool_request("spark"):
+            self.assertIsNotNone(self.state.pool_handle)
+            self.assertIsNotNone(self.state.pool_release_task)
+
+    async def test_disabled_external_unload_keeps_local_worker_when_remote_runs(self):
+        self.state.pool_external_unload_grace_seconds = None
+        async with self.state.pool_request("local"):
+            self.assertEqual(self.state.pool_model, "worker-1")
+        async with self.state.pool_request("spark"):
+            self.assertEqual(self.state.pool_model, "worker-1")
+            self.assertIsNone(self.state.pool_release_task)
+
+    async def test_speculative_warmup_skips_when_local_pool_is_busy(self):
+        entered = asyncio.Event()
+
+        async def warmup():
+            async with self.state.pool_request("local", generate=False):
+                entered.set()
+
+        async with self.state.pool_request("local"):
+            task = asyncio.create_task(warmup())
+            await asyncio.wait_for(entered.wait(), 1)
+            await task
+
+    async def test_concurrent_external_requests_do_not_serialize(self):
+        both_in_backend = asyncio.Event()
+        in_flight = 0
+
+        async def fake_loop(*, profile, forward_request, web_search_enabled, event_sink):
+            nonlocal in_flight
+            in_flight += 1
+            if in_flight == 2:
+                both_in_backend.set()
+            await asyncio.wait_for(both_in_backend.wait(), 1)
+            return (
+                {"id": f"resp-{in_flight}", "usage": {}},
+                [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}],
+                0,
+            )
+
+        self.state.retained_slot_hint = {"profile_slug": "local"}
+        with (
+            mock.patch.object(self.state, "ensure_model", side_effect=lambda m: self.state.resolve_model(m)),
+            mock.patch.object(self.state, "_run_responses_loop", side_effect=fake_loop),
+        ):
+            payload = {"model": "spark", "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]}
+            r1, r2 = await asyncio.gather(
+                self.state.process_websocket_create(dict(payload)),
+                self.state.process_websocket_create(dict(payload)),
+            )
+        self.assertTrue(both_in_backend.is_set())
+        self.assertEqual(self.state.retained_slot_hint, {"profile_slug": "local"})
+        self.assertTrue(r1["response_id"])
+        self.assertTrue(r2["response_id"])
 
     def test_automatic_names_continue_past_three_and_reuse_free_names(self):
         with (

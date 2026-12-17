@@ -515,6 +515,46 @@ class WebSearchExecutorTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(client.request_count, 1)
 
+    def test_externalize_for_codex_carries_search_result_links(self) -> None:
+        out_text = web_search.format_results_for_model(
+            "compact toaster",
+            [
+                web_search.SearchResult(
+                    title="Best 2-Slice Toasters",
+                    url="https://www.nytimes.com/wirecutter/reviews/best-toaster/",
+                    snippet="Cuisinart CPT-122 pick.",
+                    engine="google",
+                    published_date="2026-08-01",
+                ),
+                web_search.SearchResult(
+                    title="Breville Review",
+                    url="https://www.rtings.com/toaster/reviews/breville",
+                    snippet="Great build.",
+                    engine="brave",
+                ),
+            ],
+        )
+        items = [
+            {
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": web_search.WEB_SEARCH_TOOL_NAME,
+                "arguments": '{"query": "compact toaster"}',
+            },
+            web_search.make_function_call_output("call_1", out_text),
+        ]
+        ext = web_search.externalize_for_codex(items)
+        self.assertEqual(len(ext), 1)
+        self.assertEqual(ext[0]["type"], "web_search_call")
+        self.assertEqual(ext[0]["action"]["query"], "compact toaster")
+        self.assertEqual(
+            ext[0]["action"]["queries"],
+            [
+                "[Best 2-Slice Toasters](https://www.nytimes.com/wirecutter/reviews/best-toaster/)",
+                "[Breville Review](https://www.rtings.com/toaster/reviews/breville)",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

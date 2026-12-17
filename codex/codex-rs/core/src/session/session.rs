@@ -62,6 +62,21 @@ use tokio_util::task::TaskTracker;
 type McpToolApprovalMetadataMap =
     HashMap<(String, String), std::sync::Weak<McpToolApprovalContext>>;
 
+/// Resumed conversations need their history in the warmup; a fresh session only
+/// needs the socket and base instructions prepared.
+pub(crate) fn startup_prewarm_input(
+    initial_history: &InitialHistory,
+) -> super::startup_prewarm::PrewarmInput {
+    match initial_history {
+        InitialHistory::Resumed(_) | InitialHistory::Forked(_) => {
+            super::startup_prewarm::PrewarmInput::History
+        }
+        InitialHistory::New | InitialHistory::Cleared => {
+            super::startup_prewarm::PrewarmInput::Base
+        }
+    }
+}
+
 /// A thread's installed reporter and the tasks that may still hand it an outcome.
 pub(crate) struct AgentOutcomeReporting {
     pub(super) reporter: Arc<dyn AgentTurnOutcomeReporter>,
@@ -2210,8 +2225,7 @@ impl Session {
                 &inherited_environments,
                 &session_configuration.environments,
             );
-            sess.schedule_startup_prewarm(super::startup_prewarm::PrewarmInput::Base)
-                .await;
+            let prewarm_input = startup_prewarm_input(&initial_history);
             let session_start_source = match &initial_history {
                 InitialHistory::Forked(_) if forked_from_id.is_some() => {
                     codex_hooks::SessionStartSource::Fork
@@ -2227,6 +2241,8 @@ impl Session {
 
             // record_initial_history can emit events. We record only after the SessionConfiguredEvent is emitted.
             Box::pin(sess.record_initial_history(initial_history)).await;
+            // Resumed history must be recorded before the history-bearing warmup can project it.
+            sess.schedule_startup_prewarm(prewarm_input).await;
             if restore_child_window {
                 sess.state.lock().await.restore_auto_compact_window(
                     /*window_number*/ 0,

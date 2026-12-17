@@ -41,6 +41,7 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import socket
 import shutil
 import time
@@ -681,15 +682,49 @@ def make_function_call_output(call_id: str, text: str) -> dict[str, Any]:
     }
 
 
-def make_web_search_call_item(call_id: str, query: str) -> dict[str, Any]:
+def make_web_search_call_item(
+    call_id: str,
+    query: str,
+    sources: list[str] | None = None,
+) -> dict[str, Any]:
     """Build a Codex ``web_search_call`` ResponseItem for TUI rendering."""
 
+    action: dict[str, Any] = {"type": "search", "query": query}
+    if sources:
+        action["queries"] = list(sources)
     return {
         "type": "web_search_call",
         "id": call_id if call_id else f"ws_{uuid.uuid4().hex}",
         "status": "completed",
-        "action": {"type": "search", "query": query},
+        "action": action,
     }
+
+
+_RESULT_HEADER_RE = re.compile(r"^\d+\.\s+(.*)$")
+_RESULT_META_RE = re.compile(r"\s+\[[^\]]+\]\s*$")
+
+
+def extract_search_result_links(output_text: str, limit: int = 8) -> list[str]:
+    """Extract markdown `[title](url)` source links from formatted search output."""
+
+    if not output_text:
+        return []
+    lines = output_text.splitlines()
+    links: list[str] = []
+    seen: set[str] = set()
+    for idx, line in enumerate(lines):
+        m = _RESULT_HEADER_RE.match(line.strip())
+        if not m or idx + 1 >= len(lines):
+            continue
+        url = lines[idx + 1].strip()
+        if not (url.startswith("http://") or url.startswith("https://")) or url in seen:
+            continue
+        seen.add(url)
+        title = _RESULT_META_RE.sub("", m.group(1)).strip().replace("[", "(").replace("]", ")")
+        links.append(f"[{title}]({url})" if title else url)
+        if len(links) >= limit:
+            break
+    return links
 
 
 def make_web_fetch_call_item(call_id: str, url: str) -> dict[str, Any]:
@@ -1162,6 +1197,14 @@ def externalize_for_codex(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     turns, but Codex only sees the polished view.
     """
 
+    outputs_by_id: dict[str, str] = {}
+    for item in items:
+        if isinstance(item, dict) and item.get("type") == "function_call_output":
+            cid = str(item.get("call_id") or "")
+            out = item.get("output")
+            if cid and isinstance(out, str):
+                outputs_by_id[cid] = out
+
     consumed_outputs: set[str] = set()
     result: list[dict[str, Any]] = []
     for item in items:
@@ -1172,9 +1215,10 @@ def externalize_for_codex(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
             call_id = str(item.get("call_id") or item.get("id") or "")
             args = parse_function_call_arguments(item.get("arguments"))
             query = str(args.get("query") or "").strip()
+            sources = extract_search_result_links(outputs_by_id.get(call_id, "")) if call_id else []
             if call_id:
                 consumed_outputs.add(call_id)
-            result.append(make_web_search_call_item(call_id, query))
+            result.append(make_web_search_call_item(call_id, query, sources=sources))
             continue
         if is_web_fetch_function_call(item):
             call_id = str(item.get("call_id") or item.get("id") or "")

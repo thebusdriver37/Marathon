@@ -2386,6 +2386,34 @@ fn collect_explicit_app_ids_from_skill_items_skips_plain_mentions_with_skill_con
     assert_eq!(connector_ids, HashSet::<String>::new());
 }
 
+#[test]
+fn startup_prewarm_uses_history_for_resumed_and_forked_sessions() {
+    use crate::session::startup_prewarm::PrewarmInput;
+
+    let resumed = InitialHistory::Resumed(ResumedHistory {
+        history_revision: None,
+        conversation_id: ThreadId::default(),
+        history: Arc::new(Vec::new()),
+        rollout_path: None,
+    });
+    assert!(matches!(
+        super::session::startup_prewarm_input(&resumed),
+        PrewarmInput::History
+    ));
+    assert!(matches!(
+        super::session::startup_prewarm_input(&InitialHistory::Forked(Vec::new())),
+        PrewarmInput::History
+    ));
+    assert!(matches!(
+        super::session::startup_prewarm_input(&InitialHistory::New),
+        PrewarmInput::Base
+    ));
+    assert!(matches!(
+        super::session::startup_prewarm_input(&InitialHistory::Cleared),
+        PrewarmInput::Base
+    ));
+}
+
 #[tokio::test]
 async fn record_initial_history_reconstructs_resumed_transcript() {
     let (session, turn_context) = make_session_and_context().await;

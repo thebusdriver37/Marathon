@@ -22,16 +22,17 @@ class InklingTests(unittest.TestCase):
             supported_reasoning_levels=tuple((x, x) for x in ('none', 'low', 'medium', 'xhigh')))
 
     def test_family_selection_and_bounded_profiles(self):
+        # Inkling 2 Mini was deprecated 2026-12-05: weights, cache and catalog
+        # entries are gone, so its model files now resolve to the generic family.
         raw = catalog.tomllib.loads((ROOT / 'config/runtime_catalog.toml').read_text())
         family = catalog._family_for(Path('/models/Inkling-2-Mini-IQ4_NL.gguf'), catalog.families(raw))
-        self.assertEqual(family.id, 'inkling-2-mini')
+        self.assertEqual(family.id, 'generic')
         renamed = catalog._family_for(Path('/models/model.gguf'), catalog.families(raw), metadata_name='Inkling 2 Mini')
         self.assertEqual(renamed.id, family.id)
-        self.assertEqual(family.reasoning_transport, 'responses')
-        self.assertEqual(family.default_profile, 'maya-262k')
-        self.assertEqual([(p.context, p.ubatch) for p in family.profiles], [(262144, 2048), (364544, 2048)])
-        self.assertTrue(all(p.tool_thinking_budget is None for p in family.profiles))
-        self.assertTrue(catalog._model_sidecar(Path('dspark-Inkling-2-Mini-Q8_0.gguf')))
+        self.assertNotIn('inkling-2-mini', [f.id for f in catalog.families(raw)])
+        backend_ids = [b['id'] for b in raw.get('backends', [])]
+        self.assertNotIn('inkling-maya', backend_ids)
+        self.assertNotIn('inkling-maya-large', backend_ids)
 
     def test_all_efforts_survive_normalization_including_none(self):
         for effort in ('none', 'low', 'medium', 'xhigh'):

@@ -20,6 +20,7 @@ import copy
 import fnmatch
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -35,7 +36,7 @@ from collections.abc import Callable
 from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field, replace
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from urllib.parse import quote
 from pathlib import Path
 from typing import Any
@@ -676,6 +677,22 @@ def _leading_context_items(request: dict[str, Any]) -> list[dict[str, Any]]:
             break
         initial.append(item)
     return initial
+
+
+def _engine_history_prefill_body(request: dict[str, Any]) -> dict[str, Any]:
+    """The exact prompt prefix as a one-token request that seeds an engine cache."""
+    body = {
+        key: copy.deepcopy(value) for key, value in request.items()
+        if key not in {
+            "input", "stream", "previous_response_id", "background", "store",
+            "generate", "max_output_tokens",
+        }
+        and not key.startswith("_")
+    }
+    body["input"] = copy.deepcopy(request.get("input") or [])
+    body["stream"] = False
+    body["max_output_tokens"] = 1
+    return body
 
 
 def _starter_responses_bodies(request: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1325,9 +1342,10 @@ def _disable_responses_reasoning_for_recovery(
     """Mirror the chat-template recovery: a forced action should not restart thinking.
 
     Only for Responses backends that declare an explicit `none` effort, so a
-    server that rejects it never receives one.
+    server that rejects it never receives one. Skip Maya prefix-cached models
+    where flipping reasoning effort mid-turn invalidates the entire KV cache.
     """
-    if profile.reasoning_transport != "responses":
+    if profile.reasoning_transport != "responses" or profile.cache_backend == "maya":
         return
     if "none" not in {effort for effort, _ in profile.supported_reasoning_levels}:
         return
@@ -2105,6 +2123,76 @@ def _apply_patch_protocol_error(item: dict[str, Any], limit: int) -> str | None:
     return None
 
 
+def _coerce_function_call_item(
+    item: dict[str, Any],
+    tools: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    """Coerce obvious stringified scalars (e.g. session_id: "68098" -> 68098) to match the offered schema."""
+    if not tools or not isinstance(item, dict) or item.get("type") != "function_call":
+        return item
+    name = item.get("name")
+    offered = next((t for t in tools if t.get("name") == name and t.get("type") == "function"), None)
+    if offered is None:
+        return item
+    schema = offered.get("parameters")
+    props = schema.get("properties") if isinstance(schema, dict) else None
+    if not isinstance(props, dict) or not props:
+        return item
+    raw_args = item.get("arguments")
+    if isinstance(raw_args, str):
+        try:
+            parsed = json.loads(raw_args)
+        except (ValueError, RecursionError):
+            return item
+    elif isinstance(raw_args, dict):
+        parsed = dict(raw_args)
+    else:
+        return item
+    if not isinstance(parsed, dict):
+        return item
+    changed = False
+    for key, val in list(parsed.items()):
+        if not isinstance(val, str):
+            continue
+        prop = props.get(key)
+        if not isinstance(prop, dict):
+            continue
+        raw_type = prop.get("type")
+        allowed = [raw_type] if isinstance(raw_type, str) else list(raw_type) if isinstance(raw_type, list) else []
+        if not allowed or "string" in allowed:
+            continue
+        stripped = val.strip()
+        if "integer" in allowed:
+            if re.fullmatch(r"[+-]?\d+", stripped):
+                parsed[key] = int(stripped)
+                changed = True
+        elif "number" in allowed:
+            if re.fullmatch(r"[+-]?\d+", stripped):
+                parsed[key] = int(stripped)
+                changed = True
+            else:
+                try:
+                    num = float(stripped)
+                except ValueError:
+                    continue
+                if math.isfinite(num):
+                    parsed[key] = num
+                    changed = True
+        elif "boolean" in allowed:
+            low = stripped.lower()
+            if low == "true":
+                parsed[key] = True
+                changed = True
+            elif low == "false":
+                parsed[key] = False
+                changed = True
+    if not changed:
+        return item
+    updated = dict(item)
+    updated["arguments"] = json.dumps(parsed, separators=(",", ":"), allow_nan=False) if isinstance(raw_args, str) else parsed
+    return updated
+
+
 def _response_tool_protocol_error(
     response: dict[str, Any],
     limit: int,
@@ -2147,7 +2235,12 @@ def _response_tool_protocol_error(
                 if error is not None:
                     location = ".".join(map(str, error.absolute_path)) or "arguments"
                     fields = ", ".join(schema.get("properties", {})) if isinstance(schema, dict) else ""
-                    return f"tool {name!r} violates {error.validator} at {location}; use the offered schema (fields: {fields})"
+                    detail = (
+                        f" (expected {error.validator_value!r}, got {type(error.instance).__name__!r})"
+                        if error.validator == "type"
+                        else ""
+                    )
+                    return f"tool {name!r} violates {error.validator} at {location}{detail}; use the offered schema (fields: {fields})"
             elif offered.get("type") != "custom" and name != APPLY_PATCH_TOOL_NAME:
                 return f"tool {name!r} requires JSON function arguments, not custom input"
         if isinstance(item, dict) and _is_apply_patch_function_call(item):
@@ -2443,6 +2536,21 @@ def _external_reasoning_item(item: dict[str, Any]) -> dict[str, Any]:
         "content": [{"type": "reasoning_text", "text": part["text"]}
                     for part in restored["content"]],
     }
+
+
+def _externalize_request_reasoning(request: dict[str, Any]) -> None:
+    """Translate reasoning the router appended mid-turn (tool loops, recovery).
+
+    Normalization translates the client's history, but loop iterations append
+    freshly sanitized output whose reasoning is in our local `text` replay
+    format, which external Responses servers (Maya) reject with a 400.
+    """
+    items = request.get("input")
+    if isinstance(items, list):
+        request["input"] = [
+            _external_reasoning_item(item) if isinstance(item, dict) else item
+            for item in items
+        ]
 
 
 FAST_SERVICE_TIER_VALUES = ("priority", "fast")
@@ -2771,20 +2879,20 @@ class RouterState:
         self.retained_slot_key_hashes: dict[str, str] = {}
         self.cache_handoff_profile: str | None = None
         self.pool_request_lock = asyncio.Lock()
-        try:
-            self.pool_external_unload_grace_seconds = max(
-                0.0,
-                float(
-                    os.getenv(
-                        "MARATHON_POOL_EXTERNAL_UNLOAD_GRACE_SECONDS",
-                        str(DEFAULT_POOL_EXTERNAL_UNLOAD_GRACE_SECONDS),
-                    )
-                ),
-            )
-        except ValueError as exc:
-            raise ValueError(
-                "MARATHON_POOL_EXTERNAL_UNLOAD_GRACE_SECONDS must be a number"
-            ) from exc
+        raw_grace = os.getenv(
+            "MARATHON_POOL_EXTERNAL_UNLOAD_GRACE_SECONDS",
+            str(DEFAULT_POOL_EXTERNAL_UNLOAD_GRACE_SECONDS),
+        ).strip()
+        if raw_grace.lower() in {"off", "none", "never", "false", "disabled"}:
+            self.pool_external_unload_grace_seconds: float | None = None
+        else:
+            try:
+                parsed_grace = float(raw_grace)
+            except ValueError as exc:
+                raise ValueError(
+                    "MARATHON_POOL_EXTERNAL_UNLOAD_GRACE_SECONDS must be a number or 'never'"
+                ) from exc
+            self.pool_external_unload_grace_seconds = None if parsed_grace < 0 else parsed_grace
         self.pool_release_task: asyncio.Task[Any] | None = None
         self.pool_release_unloading = False
         self.available_profiles: dict[str, ModelProfile] = {}
@@ -3177,8 +3285,11 @@ class RouterState:
         actions: dict[str, list[str]] = {}
         for key, item in calls.items():
             if key in outputs:
-                action = externalize_for_codex([item])[0].get("action")
-                actions.setdefault(_stable_json(action), []).append(key)
+                for variant in (externalize_for_codex([item])[0], externalize_for_codex([item, outputs[key]])[0]):
+                    act_key = _stable_json(variant.get("action"))
+                    bucket = actions.setdefault(act_key, [])
+                    if key not in bucket:
+                        bucket.append(key)
         restored = []
         for item in items:
             key = item.get("id") if isinstance(item, dict) else None
@@ -3412,7 +3523,10 @@ class RouterState:
                     "default_verbosity": None,
                     "apply_patch_tool_type": "freeform",
                     "web_search_tool_type": "text",
-                    "truncation_policy": {"mode": "tokens", "limit": profile.truncation_limit},
+                    "truncation_policy": {
+                        "mode": "tokens",
+                        "limit": max(1, min(profile.truncation_limit, 10_000)),
+                    },
                     "supports_parallel_tool_calls": profile.supports_parallel_tool_calls,
                     "supports_image_detail_original": False,
                     "context_window": profile.context_window,
@@ -3579,10 +3693,40 @@ class RouterState:
         assert lease is not None
         return lease
 
+    def _is_concurrent_external_profile(self, profile: ModelProfile) -> bool:
+        """True for remote/external models with no local pool worker or router-managed slot/cache."""
+        return (
+            profile.external
+            and not profile.supports_slots
+            and profile.cache_backend == "engine"
+            and profile.slug not in getattr(self, "pool_slugs", ())
+            and profile.slug not in getattr(self, "pool_profile_backends", {})
+        )
+
     @asynccontextmanager
     async def pool_request(self, requested_model: str | None, *, generate: bool = True):
         """Keep routing and worker ownership stable for the entire request."""
         if not getattr(self, "pool_backend", None):
+            yield
+            return
+        resolved = self.resolve_model(requested_model)
+        if self._is_concurrent_external_profile(resolved):
+            # External models with no local pool worker or router-managed slot/cache
+            # must not hold pool_request_lock across generation so multiple remote
+            # conversations (and local pooled work) can run concurrently. Trigger
+            # the external-switch grace unload only when enabled and a local worker is idle.
+            if self.pool_external_unload_grace_seconds is not None and not self.pool_request_lock.locked():
+                async with self.pool_request_lock:
+                    if self.pool_handle is not None:
+                        tasks = list(self.starter_prewarm_tasks.values())
+                        for task in tasks:
+                            task.cancel()
+                        if tasks:
+                            await asyncio.gather(*tasks, return_exceptions=True)
+                        self._schedule_pool_release()
+            yield
+            return
+        if not generate and self.pool_request_lock.locked():
             yield
             return
         async with self.pool_request_lock:
@@ -3635,7 +3779,11 @@ class RouterState:
             yield
 
     def _schedule_pool_release(self) -> None:
-        if self.pool_handle is None or self.pool_release_task is not None:
+        if (
+            self.pool_external_unload_grace_seconds is None
+            or self.pool_handle is None
+            or self.pool_release_task is not None
+        ):
             return
         worker = self.pool_model
         self.telemetry.emit(
@@ -4137,6 +4285,11 @@ class RouterState:
 
                 if event_type == "response.output_item.done":
                     if isinstance(item, dict):
+                        coerced_item = _coerce_function_call_item(item, request.get("tools", []))
+                        if coerced_item is not item:
+                            item = coerced_item
+                            event = copy.deepcopy(event)
+                            event["item"] = item
                         protocol_error = _response_tool_protocol_error({"output": [item]}, tool_argument_limit, request.get("tools", []))
                         if protocol_error:
                             raise ToolProtocolError(protocol_error)
@@ -4276,6 +4429,12 @@ class RouterState:
             backend_response["output"] = list(output_items)
         elif not isinstance(backend_response.get("output"), list):
             backend_response["output"] = []
+        else:
+            tools = request.get("tools", [])
+            backend_response["output"] = [
+                _coerce_function_call_item(item, tools) if isinstance(item, dict) else item
+                for item in backend_response["output"]
+            ]
         if "usage" not in backend_response:
             backend_response["usage"] = copy.deepcopy(DEFAULT_USAGE)
         protocol_error = _response_tool_protocol_error(backend_response, tool_argument_limit, request.get("tools", []))
@@ -4832,16 +4991,28 @@ class RouterState:
     ) -> dict[str, Any]:
         """Restore the starter slot after Ready without blocking the frontend."""
 
-        if getattr(self, "pool_backend", None) and self.pool_handle is None:
+        pooled = (
+            profile.slug in getattr(self, "pool_slugs", ())
+            or profile.slug in getattr(self, "pool_profile_backends", {})
+        )
+        if pooled and getattr(self, "pool_backend", None) and self.pool_handle is None:
             return {"status": "skipped", "reason": "no local worker reserved for optional warmup"}
 
-        if getattr(self, "_closing", False) or profile.slug in self.live_slot_by_model:
+        if getattr(self, "_closing", False):
+            return {"status": "skipped"}
+        live_response_id = self.live_slot_by_model.get(profile.slug)
+        live_cache_key = getattr(self, "live_prompt_cache_key_by_model", {}).get(profile.slug)
+        if live_response_id is not None and (not prompt_cache_key or live_cache_key == prompt_cache_key):
             return {"status": "skipped"}
         if not profile.supports_slots:
             if profile.cache.starter_prefill and getattr(self, "starter_cache_enabled", False):
                 # Engine-stored starter (Inkling with cache_backend = "maya"): load the worker, then
                 # prefill and save the starter while the owner types.
                 return self._schedule_engine_starter_prewarm(profile, request)
+            if profile.cache.prefill_by_generation and request.get("input"):
+                # The engine has only its own prefix cache. A history warmup carries the
+                # exact prompt prefix, so one generated token seeds it while the owner types.
+                return self._schedule_engine_prefix_prefill(profile, request, prompt_cache_key)
             # No slot to restore, but a warmup still says this model is about to be used (Majesty sends one
             # while the owner types): load its worker now, so the first request does not wait for the load.
             return self._schedule_model_load(profile)
@@ -4850,18 +5021,105 @@ class RouterState:
 
         previous = self.starter_prewarm_tasks.get(profile.slug)
         if previous is not None and not previous.done():
-            return {"status": "already-scheduled"}
+            previous_key = getattr(previous, "_marathon_cache_key", None)
+            if not prompt_cache_key or previous_key == prompt_cache_key:
+                return {"status": "already-scheduled"}
+            previous.cancel()
         task = asyncio.create_task(
             self._prewarm_starter_cache(
                 profile,
                 copy.deepcopy(request),
                 response_id,
                 prompt_cache_key,
+                expected_live_response_id=live_response_id,
             ),
             name=f"marathon-starter-prewarm-{profile.slug}",
         )
+        setattr(task, "_marathon_cache_key", prompt_cache_key)
         self.starter_prewarm_tasks[profile.slug] = task
         return {"status": "scheduled"}
+
+    async def _cancel_stale_prewarms(
+        self, profile_slug: str, prompt_cache_key: str,
+    ) -> None:
+        """Abort background prewarms for other models or other conversations before taking backend_lock."""
+        tasks = getattr(self, "starter_prewarm_tasks", None)
+        if not tasks:
+            return
+        to_cancel: list[asyncio.Task[Any]] = []
+        for slug, task in list(tasks.items()):
+            if task.done():
+                continue
+            task_key = getattr(task, "_marathon_cache_key", None)
+            if slug != profile_slug or (
+                prompt_cache_key and task_key and task_key != prompt_cache_key
+            ):
+                task.cancel()
+                to_cancel.append(task)
+        if to_cancel:
+            await asyncio.gather(*to_cancel, return_exceptions=True)
+
+    def _schedule_engine_prefix_prefill(
+        self, profile: ModelProfile, request: dict[str, Any], prompt_cache_key: str = "",
+    ) -> dict[str, Any]:
+        if getattr(self, "_closing", False):
+            return {"status": "skipped"}
+        previous = self.starter_prewarm_tasks.get(profile.slug)
+        if previous is not None and not previous.done():
+            previous_key = getattr(previous, "_marathon_cache_key", None)
+            if not prompt_cache_key or previous_key == prompt_cache_key:
+                return {"status": "already-scheduled", "kind": "engine-prefill"}
+            previous.cancel()
+        task = asyncio.create_task(
+            self._prewarm_engine_prefix(profile, copy.deepcopy(request)),
+            name=f"marathon-engine-prefill-{profile.slug}",
+        )
+        setattr(task, "_marathon_cache_key", prompt_cache_key)
+        self.starter_prewarm_tasks[profile.slug] = task
+        return {"status": "scheduled", "kind": "engine-prefill"}
+
+    async def _prewarm_engine_prefix(
+        self, profile: ModelProfile, request: dict[str, Any],
+    ) -> None:
+        current_task = asyncio.current_task()
+        started = time.perf_counter()
+        try:
+            await self.ensure_model_async(profile.slug)
+            async with self.backend_lock:
+                if getattr(self, "_closing", False) or not self._cache_target_ready(profile):
+                    return
+                result = await self._request_with_image_limit(
+                    profile, _engine_history_prefill_body(request), None,
+                )
+            usage = result.get("usage") if isinstance(result, dict) else None
+            usage_details = (
+                usage.get("input_tokens_details") if isinstance(usage, dict) else None
+            )
+            self.telemetry.emit(
+                "router.engine_prefix.prewarm_completed",
+                {
+                    "profile_slug": profile.slug,
+                    "duration_ms": (time.perf_counter() - started) * 1000.0,
+                    "input_tokens": (
+                        usage.get("input_tokens") if isinstance(usage, dict) else None
+                    ),
+                    "cached_tokens": (
+                        usage_details.get("cached_tokens")
+                        if isinstance(usage_details, dict) else None
+                    ),
+                },
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.telemetry.emit(
+                "router.engine_prefix.prewarm_failed",
+                {"profile_slug": profile.slug, "error": str(exc)[:300]},
+                level="warning",
+            )
+        finally:
+            if self.starter_prewarm_tasks.get(profile.slug) is current_task:
+                self.starter_prewarm_tasks.pop(profile.slug, None)
 
     def _schedule_engine_starter_prewarm(
         self, profile: ModelProfile, request: dict[str, Any],
@@ -4962,18 +5220,30 @@ class RouterState:
         request: dict[str, Any],
         response_id: str,
         prompt_cache_key: str,
+        *,
+        expected_live_response_id: str | None = None,
     ) -> None:
         current_task = asyncio.current_task()
         started = time.perf_counter()
         try:
             await self.ensure_model_async(profile.slug)
+            if (
+                expected_live_response_id is not None
+                and profile.slug in getattr(self, "pending_checkpoints", {})
+            ):
+                await self.flush_conversation_checkpoints()
             async with self.backend_lock:
-                if (
-                    getattr(self, "_closing", False)
-                    or profile.slug in self.live_slot_by_model
+                if getattr(self, "_closing", False):
+                    return
+                current_live = self.live_slot_by_model.get(profile.slug)
+                if current_live is not None and current_live != expected_live_response_id:
+                    return
+                if current_live is not None and (
+                    not prompt_cache_key
+                    or getattr(self, "live_prompt_cache_key_by_model", {}).get(profile.slug) == prompt_cache_key
                 ):
                     return
-                if await self._adopt_retained_slot(
+                if current_live is None and await self._adopt_retained_slot(
                     profile, self._conversation_scaffold_fingerprint(profile, request), prompt_cache_key
                 ):
                     return
@@ -6293,6 +6563,8 @@ class RouterState:
         event_sink: StreamEventSink | None,
     ) -> dict[str, Any]:
         request = copy.deepcopy(payload)
+        if profile.external:
+            _externalize_request_reasoning(request)
         limits = getattr(self, "backend_image_limits", None)
         if limits is None:
             limits = self.backend_image_limits = {}
@@ -6792,7 +7064,7 @@ class RouterState:
             # instead of reconstructing the turn from its original prompt.
             persist_progress()
             if event_sink is not None:
-                for item in externalize_for_codex(copy.deepcopy(pending_calls)):
+                for item in externalize_for_codex(copy.deepcopy(pending_calls) + copy.deepcopy(tool_outputs)):
                     if not await event_sink({"type": "response.output_item.done", "item": item}):
                         raise ConnectionError("websocket client disconnected")
             if frontend_work_pending:
@@ -7097,7 +7369,9 @@ class RouterState:
                 if starter_cache_result.get("status") == "scheduled"
                 else "warmup-deferred-prefix-cache"
             )
-            if starter_cache_result.get("kind") == "model-load":
+            if starter_cache_result.get("kind") == "engine-prefill":
+                slot_prepare_mode = "warmup-background-engine-prefill"
+            elif starter_cache_result.get("kind") == "model-load":
                 slot_prepare_mode = "warmup-background-model-load"
             slot_prepare_ms = (time.perf_counter() - slot_prepare_start) * 1000.0
             async with self.lineage_lock:
@@ -7183,12 +7457,17 @@ class RouterState:
             forward_request.pop("_marathon_web_search_enabled", False)
         ) and self.web_search is not None
 
+        concurrent_external = self._is_concurrent_external_profile(profile)
+        if not concurrent_external:
+            await self._cancel_stale_prewarms(profile.slug, prompt_cache_key)
         queue_started = time.perf_counter()
-        async with self.backend_lock:
+        backend_guard = nullcontext() if concurrent_external else self.backend_lock
+        async with backend_guard:
             slot_prepare_start = time.perf_counter()
             queue_wait_ms = (slot_prepare_start - queue_started) * 1000.0
-            await self._adopt_retained_slot(profile, scaffold_fingerprint, prompt_cache_key)
-            self.cache_handoff_profile = None
+            if not concurrent_external:
+                await self._adopt_retained_slot(profile, scaffold_fingerprint, prompt_cache_key)
+                self.cache_handoff_profile = None
             switch_checkpoint_result = (
                 await self._checkpoint_before_conversation_switch_locked(
                     profile,

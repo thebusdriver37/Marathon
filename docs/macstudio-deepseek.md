@@ -44,8 +44,8 @@ Opt-in keys used only by this entry:
 - `max_output_tokens = 32768`: thinking counts toward the cap; 8192 truncated
   max-effort turns. Cut-off recovery retries now send effort `none` on Responses
   backends that declare it, matching the chat-template path.
-- `disabled_tools` hides `multi_agent_v1__*` and `view_image` (about half the
-  tool schema text per request on a text-only, single-server model).
+- `disabled_tools` hides `multi_agent_v1__*`. (`view_image` was originally
+  hidden before vision validation and re-enabled on 2026-11-26.)
 - `instructions_file = "config/prompts/deepseek-v4-agent.md"` replaces the
   21K-character upstream Codex prompt with a 4K DeepSeek prompt; Marathon's
   runtime rules are still appended.
@@ -56,10 +56,12 @@ gauntlet): every setup passed every task. The full package was faster on calc
 (9.0 vs 12.5 min) and bugs (75 vs 98 s) and slower on the gauntlet (153 vs
 115 s). One run each, so treat speed differences as indicative only.
 Parallel tool calls are enabled, the Marathon default since 2026-11-12; a direct
-probe returned three independent `read_file` calls in one response. Server
-concurrency remains 1. Text-only is
-conservative pending vision validation. No server tuning, restart, GPU worker
-change, or power-setting change was performed.
+probe returned three independent `read_file` calls in one response. Vision
+(`input_modalities = ["text", "image"]` and `view_image`) was validated on
+2026-11-26 against the live Studio `mlx-serve` endpoint (direct user
+`input_image`, direct `view_image` `function_call_output`, and Marathon
+router-normalized `view_image` with `reasoning.effort = "high"`) and enabled in
+`~/.config/marathon/catalog.toml` and `config/examples/macstudio-deepseek.toml`.
 
 ## Evidence
 

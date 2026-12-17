@@ -2,12 +2,12 @@
 
 On AiGuy, Inkling is a selectable model in Marathon's `/model` picker and Majesty's
 Marathon model list. Qwen remains the remembered default. Choose `Inkling 2 Mini`
-(262144 context) or `Inkling 2 Mini 344K` (344064 context). A one-off terminal launch
+(262144 context) or `Inkling 2 Mini 364K` (364544 context; the model ID stays `inkling-2-mini-344k`). A one-off terminal launch
 can use `marathon codex -m inkling-2-mini`.
 
 The deployment uses Maya c520fd14de plus attention-split.patch, attention split 80,
 UD-Q4_K_XL target weights, FP8 KV, fixed width-4 DSpark and a 16384-token draft
-context. Prefill chunks are 2048 for 262K and 512 for 344K. DSpark changed some
+context. Prefill chunks are 2048 for both presets. DSpark changed some
 complete greedy outputs in the audit; the owner approved this configuration based
 on measured agent quality. These results do not claim lossless equivalence.
 
@@ -26,6 +26,27 @@ owner-only Unix socket, keeping its card reserved if its client dies during cold
 load. Switching model pools unloads the old worker before releasing its lease.
 Normal Inkling router exit unloads its worker; an abandoned broker worker expires
 at the same 900-second idle TTL as Qwen. No card is dedicated to Inkling.
+
+**364K fast-prefill preset (2026-11-23).** Image `6418e0a9` (gpu-control `2631c51`, `6b50d8d`):
+fast-prefill.patch on the unified-cache stack; the large preset is 364544 context, chunk 2048,
+FP32 MoE accumulation, TF32 loop gates, fast flash attention, arena-aliased scratch, two prompt-end
+snapshots, exact KV (no sparse pages). 262K is byte-identical to before. Prefill 1.56-1.8x
+(50K 4012, 200K 2810, 343K 2174 tok/s on a 3090), agentic first request 43.4 -> 29.2 s, hot turn
+1.86 -> 1.22 s; gate 60/63, hard 281K 10/12 (same misses as every prior run), 330K 3/3. Not
+bit-exact with the old 344K preset. Rollback: `--context 344064` in llama-swap config and the
+catalog backup `catalog.toml.bak-before-364k-20261123` (image keeps working at 344064), or pin
+image `0f60dc23`. Evidence `~/AI/experiments/inkling364-exact-20261123/REPORT.md`.
+
+**344K headroom (2026-11-22).** The 344K preset used to leave almost no spare VRAM:
+13 MiB free at peak on a 3090, and one expert slot short (3071/3072) on the 3090 Ti
+cards (GPU 1, 2), where `native_guard.py` refused and the broker crash-looped. Image
+`ff4b4cd0` (gpu-control `32cd8a1`, scratch-fit.patch, `IK2_SCRATCH_FIT=1` for 344K only)
+sizes the attention scratch to its real use: about 200 MiB back with byte-identical
+tokens and unchanged speed, context, chunk and resident room. The 344K durable cache is
+back on. The machine catalog's `inkling-maya-large` pool is GPUs 2, 3, 0, 1 (GPU 1
+added 2026-11-22 after the desktop moved off that card; it drove the desktop before
+then). Details, evidence and rollback: the runtime README section
+"344K headroom" and `~/AI/experiments/inkling344-headroom-20261122/`.
 
 The portable catalog only declares backend placeholders. Configure both pools in
 `~/.config/marathon/catalog.toml` before selecting its GGUF in setup; it has no slow

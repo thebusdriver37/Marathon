@@ -7,9 +7,10 @@ description = "Mac Studio MLX 3.0bpw v1.1, 256K context, concurrency 1"
 base_url = "http://127.0.0.1:11235/v1"
 context = 262144
 auto_compact_token_limit = 229376
-truncation_limit = 221184
+# Per-tool-output token ceiling for Codex exec_command (not context window).
+truncation_limit = 6000
 supports_parallel_tool_calls = true
-input_modalities = ["text"]
+input_modalities = ["text", "image"]
 reasoning_transport = "responses"
 # mlx-serve renders DeepSeek's thinking only when a reasoning effort is sent;
 # without one every request ran in non-thinking chat mode (found 2026-11-12).
@@ -25,7 +26,7 @@ reasoning_levels = [
 native_instruction_roles = true
 # DeepSeek thinks inside the output budget; 8192 truncated max-effort turns.
 max_output_tokens = 32768
-# Text-only, single-server: hide the multi-agent controls and image viewer.
-disabled_tools = ["multi_agent_v1__*", "view_image"]
+# Hide the multi-agent controls; vision (view_image) is validated and enabled.
+disabled_tools = ["multi_agent_v1__*"]
 # Compact agent prompt tuned for DeepSeek V4 (Marathon runtime rules still appended).
 instructions_file = "config/prompts/deepseek-v4-agent.md"

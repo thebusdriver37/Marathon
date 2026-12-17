@@ -38,9 +38,22 @@ class StudioCatalogTests(unittest.TestCase):
         self.assertEqual(model['visibility'], 'list')
         self.assertEqual(model['context_window'], 262144)
         self.assertEqual(model['auto_compact_token_limit'], 229376)
-        self.assertEqual(model['truncation_policy']['limit'], 221184)
+        self.assertEqual(model['truncation_policy']['limit'], 6000)
         self.assertTrue(model['supports_parallel_tool_calls'])
+        self.assertEqual(model['input_modalities'], ['text', 'image'])
         self.assertEqual(model['default_reasoning_level'], 'high')
+
+    def test_model_catalog_caps_oversized_truncation_policy(self):
+        profile = _studio_profiles()['macstudio-deepseek']
+        oversized = router.ModelProfile(**{**profile.__dict__, 'truncation_limit': 221184})
+        profiles = {'macstudio-deepseek': oversized}
+        state = object.__new__(router.RouterState)
+        state.available_profiles = profiles
+        state._refresh_profiles = lambda: profiles
+        with mock.patch.object(router, '_base_instructions', return_value='Synthetic instructions'):
+            payload = state.model_catalog()
+        model, = payload['models']
+        self.assertEqual(model['truncation_policy']['limit'], 10000)
 
     def test_default_request_enables_server_thinking(self):
         # mlx-serve leaves DeepSeek in chat mode unless a reasoning effort arrives.
@@ -77,7 +90,8 @@ class StudioCatalogTests(unittest.TestCase):
                  for name in ('exec_command', 'apply_patch', 'view_image', 'multi_agent_v1__spawn_agent', 'get_goal')]
         request = {'model': profile.alias, 'input': [], 'tools': tools}
         router.normalize_responses_request(request, profile)
-        self.assertEqual([tool['name'] for tool in request['tools']], ['exec_command', 'apply_patch', 'get_goal'])
+        self.assertEqual([tool['name'] for tool in request['tools']],
+                         ['exec_command', 'apply_patch', 'view_image', 'get_goal'])
         base = router._profile_base_instructions('UPSTREAM CODEX PROMPT', profile)
         self.assertNotIn('UPSTREAM CODEX PROMPT', base)
         self.assertIn('You are a coding agent running in Marathon', base)
@@ -93,6 +107,10 @@ class StudioCatalogTests(unittest.TestCase):
         request = {'reasoning': {'effort': 'high'}}
         router._disable_responses_reasoning_for_recovery(request, no_none)
         self.assertEqual(request['reasoning'], {'effort': 'high'})
+        maya = router.ModelProfile(**{**profile.__dict__, 'cache_backend': 'maya'})
+        request = {'reasoning': {'effort': 'medium'}}
+        router._disable_responses_reasoning_for_recovery(request, maya)
+        self.assertEqual(request['reasoning'], {'effort': 'medium'})
 
     def test_other_profiles_keep_router_defaults(self):
         profile = router.ModelProfile(**{**_studio_profiles()['macstudio-deepseek'].__dict__,

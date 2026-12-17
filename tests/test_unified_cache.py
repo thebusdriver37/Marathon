@@ -84,6 +84,11 @@ class CapabilityTests(unittest.TestCase):
         self.assertIsInstance(cache.adapter_for(caps), cache.LlamaCppSlotAdapter)
         self.assertIsInstance(cache.adapter_for(cache.MAYA_PREFIX), cache.MayaPrefixAdapter)
         self.assertFalse(cache.ENGINE_PREFIX.explicit_save or cache.ENGINE_PREFIX.starter_prefill)
+        self.assertTrue(cache.ENGINE_PREFIX.prefill_by_generation)
+        self.assertFalse(
+            cache.LLAMACPP_SLOTS.prefill_by_generation
+            or cache.MAYA_PREFIX.prefill_by_generation
+        )
 
     def test_catalog_cache_backend_is_validated(self):
         base = ('[[external_models]]\nid = "inkling-2-mini"\nmodel = "inkling-2-mini"\n'
@@ -227,7 +232,9 @@ class WarmupTests(unittest.TestCase):
         state.starter_cache_enabled = starter_enabled
         state.live_slot_by_model = {}
         state.starter_prewarm_tasks = {}
+        state.backend_lock = asyncio.Lock()
         state.ensure_model_async = mock.AsyncMock()
+        state._request_json = mock.AsyncMock(return_value={"usage": {"input_tokens": 100}})
         state._schedule_engine_starter_prewarm = mock.Mock(return_value={"status": "scheduled"})
         state.telemetry = mock.Mock()
         return state
@@ -247,12 +254,25 @@ class WarmupTests(unittest.TestCase):
         state._schedule_engine_starter_prewarm.assert_called_once()
         state.ensure_model_async.assert_not_awaited()
 
-    def test_without_starter_or_cache_backend_the_warmup_still_loads_the_worker(self):
-        for prof, enabled in ((profile(cache_backend="engine"), True), (profile(), False)):
-            state = self.state(enabled)
-            self.assertEqual(self.run_warmup(state, prof), {"status": "scheduled", "kind": "model-load"})
-            state._schedule_engine_starter_prewarm.assert_not_called()
-            state.ensure_model_async.assert_awaited_once_with(prof.slug)
+    def test_engine_prefix_history_prefills_and_maya_without_starter_loads_worker(self):
+        engine = profile(cache_backend="engine")
+        state = self.state()
+        self.assertEqual(
+            self.run_warmup(state, engine),
+            {"status": "scheduled", "kind": "engine-prefill"},
+        )
+        state._schedule_engine_starter_prewarm.assert_not_called()
+        state.ensure_model_async.assert_awaited_once_with(engine.slug)
+        self.assertEqual(state._request_json.await_count, 1)
+
+        maya = profile()
+        state = self.state(False)
+        self.assertEqual(
+            self.run_warmup(state, maya),
+            {"status": "scheduled", "kind": "model-load"},
+        )
+        state._schedule_engine_starter_prewarm.assert_not_called()
+        state.ensure_model_async.assert_awaited_once_with(maya.slug)
 
 
 class WarmupStarterContextTests(unittest.TestCase):
